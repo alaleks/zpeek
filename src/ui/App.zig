@@ -2206,44 +2206,55 @@ fn showHelp(app: *App) !void {
 }
 
 fn welcome(app: *App) !void {
-    const a = app.frame_arena.allocator();
-    const inner: usize = 62;
-    var lines: std.ArrayList(Transcript.Line) = .empty;
-    const top = try std.mem.concat(a, u8, &.{ " ╭", try repeat(a, "─", inner), "╮" });
-    const bottom = try std.mem.concat(a, u8, &.{ " ╰", try repeat(a, "─", inner), "╯" });
-    try lines.append(a, try a.dupe(Segment, &.{.{ .text = top, .style = theme.border_focus }}));
-    const rows = [_][]const Segment{
-        &.{.{ .text = "  zpeek", .style = .{ .fg = theme.accent } }},
-        &.{.{ .text = "  terminal database client", .style = theme.dim }},
-        &.{},
-        &.{.{ .text = "  PostgreSQL · MySQL/MariaDB · SQLite · ClickHouse", .style = theme.dim }},
-        &.{.{ .text = "  + CockroachDB · YugabyteDB · TiDB · Redshift · Aurora…", .style = theme.dim }},
+    const lines = [_]Transcript.Line{
+        &.{
+            .{ .text = "  zpeek", .style = theme.accent_bold },
+            .{ .text = " · PostgreSQL · MySQL/MariaDB · SQLite · ClickHouse", .style = theme.dim },
+        },
         &.{.{ .text = "  /help · tab completes · ctrl+c twice exits", .style = theme.dim }},
     };
-    for (rows) |segs| {
-        var line: std.ArrayList(Segment) = .empty;
-        try line.append(a, .{ .text = " │", .style = theme.border_focus });
-        var w: usize = 0;
-        for (segs) |s| {
-            try line.append(a, s);
-            w += render.displayWidth(s.text);
-        }
-        try line.append(a, .{ .text = try Transcript.spaces(a, inner -| w) });
-        try line.append(a, .{ .text = "│", .style = theme.border_focus });
-        try lines.append(a, line.items);
-    }
-    try lines.append(a, try a.dupe(Segment, &.{.{ .text = bottom, .style = theme.border_focus }}));
-    try app.transcript.add(.{ .lines = lines.items });
+    try app.transcript.add(.{ .lines = &lines });
 
     if (!app.cfg.found) {
         try app.transcript.addMessage(.dim, "no config at {s} — connect with /connect <url>, or run `zpeek --init-config`", .{app.cfg.path});
     }
 }
 
-fn repeat(a: Allocator, s: []const u8, n: usize) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (0..n) |_| try out.appendSlice(a, s);
-    return out.items;
+test "welcome banner is compact and borderless" {
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "/tmp/zpeek.toml", .found = true },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+    };
+    defer {
+        app.editor.deinit();
+        app.transcript.deinit();
+        app.conn_arena.deinit();
+        app.popup_arena.deinit();
+        app.frame_arena.deinit();
+    }
+
+    try app.welcome();
+    try std.testing.expectEqual(@as(usize, 1), app.transcript.entries.items.len);
+    const lines = app.transcript.entries.items[0].content.lines;
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    for (lines) |line| {
+        for (line) |seg| {
+            try std.testing.expect(std.mem.indexOf(u8, seg.text, "╭") == null);
+            try std.testing.expect(std.mem.indexOf(u8, seg.text, "╰") == null);
+            try std.testing.expect(std.mem.indexOf(u8, seg.text, "│") == null);
+            try std.testing.expect(std.mem.indexOf(u8, seg.text, "─") == null);
+        }
+    }
 }
 
 fn tmpPrint(app: *App, comptime fmt: []const u8, args: anytype) ![]const u8 {
