@@ -2,21 +2,58 @@
 
 <p align="center"><strong>Your databases, one terminal.</strong></p>
 
-<p align="center">PostgreSQL · MySQL/MariaDB · SQLite · ClickHouse</p>
+<p align="center">
+  A keyboard-driven database client in a single native binary.<br>
+  <strong>PostgreSQL · MySQL/MariaDB · SQLite · ClickHouse</strong><br>
+  <sub>Built in Zig · ~3.4 MiB idle TUI RAM · Zero runtime dependencies · Works over SSH</sub>
+</p>
 
-![zpeek: browse orders, follow customer_id, run SQL with autocomplete, and switch between dev and prod demo databases](examples/demo.gif)
+![zpeek: browse orders, filter with WHERE, follow customer_id with f, inspect schema with w, run and save SQL queries, and switch between dev and prod](examples/demo.gif)
 
-## Less setup, more time with your data
+<p align="center"><sub>Filter rows with <code>WHERE</code>, follow foreign keys with <code>f</code>, inspect table schema with <code>w</code>, save queries with <code>ctrl+s</code>, and switch dev/prod profiles.</sub></p>
 
-zpeek lets you work with a database without leaving your editor's terminal. Open a table and browse its rows with the keyboard. You can filter the results, hide columns you don't need, or open a cell to read its full value. When a value points to another table, press `f` to see the related record without writing a join.
+## What it does
 
-For questions that need SQL, the editor provides syntax highlighting and autocomplete. Query history makes it easy to return to earlier work, and you can save queries you use often. Results can be exported as CSV or JSON. Schema inspection and query plans help when you need to understand how a query works.
+zpeek runs in the terminal you already have open, locally or over SSH, without keeping a heavy GUI client in the background.
 
-Saved connections keep your databases close at hand. Each connection can have an access mode, while color badges help you tell dev from prod. zpeek also works over SSH, so you can use the same interface on a remote server.
+- **Follow foreign keys without writing JOINs.** Put the cursor on a foreign-key cell and press `f` to inspect the referenced record right below the table.
+- **Browse data from the keyboard.** Filter with `WHERE`, sort columns, toggle visibility with `c`, and open long cells to read the full value.
+- **Write and inspect SQL.** Dialect- and schema-aware autocomplete, syntax highlighting, query plans (`/explain`), schema inspection (`/describe`, `/views`, `/triggers`), searchable history (`alt+r`), and saved queries (`ctrl+s` / `ctrl+r`).
+- **Use the same tool in scripts.** Export results as CSV or JSON from the TUI, or run one-off queries from the shell (`zpeek prod -e '...' --format csv > out.csv`).
+- **Keep environments distinct.** Named connections with color badges for dev and prod, passwords from environment variables (`password_env`), and per-profile access modes (`read_only`, `read_delete`, `full`).
+- **No runtime or client libraries to install.** Drivers for all four databases are compiled into one static binary. Connections live in TOML and saved queries are plain `.sql` files.
+
+## Performance and footprint
+
+zpeek starts in a few milliseconds and stays small in memory. An idle TUI connected to PostgreSQL uses about 3.4 MiB RSS. For large queries, zpeek drains the full server response while capping retained row data at 16 MiB, so an accidental `SELECT *` on a large table does not run the client out of memory or stall an SSH session.
+
+Measured in an isolated Debian 12 (`bookworm`) Docker container (2 vCPU, 2 GiB RAM) against local PostgreSQL 18.6 with `zpeek v0.0.24`:
+
+| Workload | Median wall time | Client CPU | Peak RSS |
+| --- | ---: | ---: | ---: |
+| Idle TUI connected to PostgreSQL | — | — | **3.39 MiB** |
+| Interactive TUI (15 rounds × 10,000 rows: query, browse, sort, `/clear`) | — | 0.29 s total | **8.61 MiB** |
+| Primary-key lookup on 2M-row table (incl. startup & connect) | **5 ms** | < 10 ms | **1.82 MiB** |
+| Page of 10,000 wide rows (`ORDER BY id LIMIT 10000`) | **10 ms** | < 10 ms | **7.86 MiB** |
+| Full scan of 2M wide rows (~1 GB wire payload) | **0.58 s** | 0.16 s | **18.66 MiB** |
+| Full scan of 20M IDs (incl. startup & connect) | **1.15 s** | 0.25 s | **35.39 MiB** |
+
+After `/clear` at the end of round 15 in the TUI run, resident memory settled at **4.58 MiB**.
+
+<details>
+<summary>Benchmark details and how to measure your own server</summary>
+
+- **Environment:** Debian 12 (`bookworm-slim`) arm64 container (`--cpus=2 --memory=2g`), local PostgreSQL 18.6 (`shared_buffers=256MB`), warm cache, `zpeek v0.0.24` static musl binary built with Zig 0.17.1 (`ReleaseSafe`).
+- **Methodology:** CLI scenarios use 1 warm-up + 5 measured runs via GNU `/usr/bin/time` (`wall` and client `CPU` are medians; `Peak RSS` is the maximum across runs). Wall time includes process startup, connection, query execution, wire transfer, and formatting. Full-scan queries read the entire server response while retaining at most 16 MiB of row data; indexes, row descriptors, and allocator capacity account for the remaining RSS.
+- **Note:** Local loopback runs exclude network latency; remote servers and different CPUs will produce different times.
+
+To measure your own setup, run the [benchmark script](benchmarks/README.md). It downloads the latest release, creates a temporary test database, measures client CPU and memory across millions of rows, and drops the test database when finished.
+
+</details>
 
 ## Quick start
 
-### 1. Install zpeek
+### 1. Install
 
 Download a binary from [GitHub Releases](https://github.com/alaleks/zpeek/releases), or install it from the terminal:
 
@@ -32,21 +69,24 @@ curl -fsSL https://raw.githubusercontent.com/alaleks/zpeek/master/install.sh | b
 irm https://raw.githubusercontent.com/alaleks/zpeek/master/install.ps1 | iex
 ```
 
-Prefer to build it yourself? With Zig 0.17.1:
+<details>
+<summary>Build from source (Zig 0.17.1)</summary>
 
 ```sh
 zig build -Doptimize=ReleaseSafe --prefix ~/.local
 ```
 
-### 2. Open a database
+</details>
 
-Already have a SQLite file? That is enough:
+### 2. Connect
+
+Open a local SQLite file:
 
 ```sh
 zpeek ./data.sqlite
 ```
 
-Or connect to a database service:
+Or connect to a database server:
 
 ```sh
 zpeek 'postgres://user@host:5432/db'
@@ -54,41 +94,37 @@ zpeek 'mysql://user@host:3306/db'
 zpeek 'clickhouse://user@host:8123/db'
 ```
 
-See [connections and TLS](docs/connections.md) for passwords, connection options, and setup details.
+Run a one-off query from a shell script:
 
-### 3. Find your way around
+```sh
+zpeek prod -e 'select id, email from users limit 100' --format csv > users.csv
+```
 
-Type `/tables` to choose a table, then press `enter` to open it. Filter or sort the rows to find what you need. If a cell contains a foreign key, select it and press `f` to open the related record.
+See [connections and TLS](docs/connections.md) for saved profiles, environment variables, and SSL options.
 
-Press `q` to return to the SQL prompt. When you need another database, use `/connect` to switch between [saved connections](docs/connections.md#saved-connections).
+### 3. First 30 seconds
+
+1. Type `/tables` and press `enter` to open a table.
+2. Press `/` to filter rows with `WHERE`, `s` to sort, or `c` to hide and jump between columns.
+3. Move to a foreign-key cell and press `f` to preview the related record.
+4. Press `q` to return to the SQL prompt, or `/connect` to switch between [saved connections](docs/connections.md#saved-connections).
 
 ## Why I built zpeek
 
-My editor didn't have a database client, and I was tired of switching between windows just to connect to a database. The tools I used also consumed more system resources than I liked, even while sitting in the background.
+My editor didn't have a database client, and I was tired of switching windows to a GUI tool that sat in the background eating RAM just so I could check a few rows.
 
-I wanted to look up data from the terminal I already had open, including records in related tables. I chose Zig because it had worked well for me before, and built zpeek around that workflow.
-
-The result is a single binary with built-in drivers that also works over SSH. Connections and saved SQL live in ordinary files you can edit yourself, so your setup stays yours.
-
-## Benchmarks
-
-In a local PostgreSQL benchmark, zpeek reached **10.27 MiB peak RSS** after 15 rounds of working with query results in the TUI. Each round included browsing and sorting before clearing the results.
-
-Reading a SQL response containing 20 million IDs took **1.56 s median**, including startup and connection, with **35.18 MiB peak RSS**.
-
-These local, warm-cache results came from Linux x86_64 with PostgreSQL 18.6 and Zig 0.17.0 `ReleaseSafe`, so your numbers may differ. The large-result test retained at most 16 MiB of row data.
-
-To measure your own setup, use the [benchmark script](benchmarks/README.md).
-It downloads the latest zpeek release and creates a test database on your server.
-After measuring client CPU and memory with millions of rows, it drops the test database
-it created.
+I wanted to inspect a table, follow a relationship, run a query, and get back to code from the terminal I already had open. I chose Zig because it had worked well for me before, and built zpeek around that workflow: one static binary with built-in drivers, usable locally or over SSH, with connections and saved SQL kept in plain files you can edit yourself.
 
 ## Documentation
 
-Start with [Connections](docs/connections.md) to set up database access and save a profile. [Configuration](docs/configuration.md) explains how to adjust zpeek to the way you work.
+| Guide | Contents |
+| --- | --- |
+| [Connections](docs/connections.md) | URLs, saved profiles, TLS, environment variables, supported databases |
+| [Usage](docs/usage.md) | Commands, keybindings, table browsing, FK preview, saved queries, CSV/JSON export, query plans |
+| [Configuration](docs/configuration.md) | TOML fields, color badges, `/config` commands, editor, autocomplete |
+| [Security](docs/security.md) | Access modes, client-side SQL checks, deletion safeguards, server permissions |
 
-The [Usage guide](docs/usage.md) covers everyday work in the TUI and serves as a reference for commands and keys. Read [Security](docs/security.md) to understand access modes and their limits.
-
-One important caveat: client-side SQL checks **are not a security boundary**. Use database permissions for hard guarantees, and [read the limitations](docs/security.md#security-boundary) before relying on access modes.
+> [!IMPORTANT]
+> Client-side SQL checks **are not a security boundary**. Use database permissions for hard guarantees, and [read the limitations](docs/security.md#security-boundary) before relying on access modes.
 
 Want to hack on zpeek? See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE).
