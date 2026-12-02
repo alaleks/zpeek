@@ -27,6 +27,7 @@ const Pg = struct {
     host: []const u8,
     port: u16,
     unix_path: ?[]const u8,
+    ssl: conninfo.SslMode = .disable,
     backend_pid: u32 = 0,
     secret_key: u32 = 0,
     server_version: []const u8 = "",
@@ -235,12 +236,13 @@ const Pg = struct {
             return error.ConnectionLost;
         }
         return self.runQuery(gpa, sql, opts) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
             error.QueryFailed => return error.QueryFailed,
             error.Canceled => return error.Canceled,
             else => {
                 self.broken = true;
-                if (self.t.read_timed_out) {
+                if (err == error.OutOfMemory) {
+                    self.err.set(self.gpa, "out of memory while reading query response; connection discarded", .{});
+                } else if (self.t.read_timed_out) {
                     self.err.set(self.gpa, "database response timed out after 300 s", .{});
                 } else {
                     self.err.set(self.gpa, "connection lost: {t}", .{err});
@@ -293,7 +295,7 @@ const Pg = struct {
                         const len = try r.takeInt(i32, .big);
                         row.put(i, if (len < 0) null else try r.take(@intCast(len)));
                     }
-                    try b.addRow(row.row, opts);
+                    try b.commitRow(row);
                 },
                 'C' => {
                     const tag = std.mem.sliceTo(m, 0);
@@ -335,7 +337,7 @@ const Pg = struct {
                     const value = std.mem.trimEnd(u8, m, "\r\n");
                     var row = (try b.allocRow(1, value.len, opts)) orelse continue;
                     row.put(0, value);
-                    try b.addRow(row.row, opts);
+                    try b.commitRow(row);
                 } else if (copy_out) {
                     b.result.truncated = true;
                 },
@@ -361,6 +363,15 @@ const Pg = struct {
         var diag: []const u8 = "";
         const t = Transport.connect(self.gpa, self.io, self.host, self.port, self.unix_path, &diag) catch return;
         defer t.close();
+        self.sendCancel(t);
+    }
+
+    fn sendCancel(self: *Pg, t: *Transport) void {
+        if (self.t.isTls()) {
+            var err: db.ErrorText = .{};
+            defer err.deinit(self.gpa);
+            negotiateTls(t, if (self.ssl == .prefer) .require else self.ssl, self.host, &err) catch return;
+        }
         var body: [12]u8 = undefined;
         std.mem.writeInt(u32, body[0..4], cancel_request_code, .big);
         std.mem.writeInt(u32, body[4..8], self.backend_pid, .big);
@@ -369,6 +380,8 @@ const Pg = struct {
         w.writeInt(u32, 16, .big) catch return;
         w.writeAll(&body) catch return;
         t.flush() catch return;
+        // The server closes the cancel connection after processing the request.
+        _ = t.reader().takeByte() catch return;
     }
 
     fn lastError(ptr: *anyopaque) []const u8 {
@@ -577,10 +590,11 @@ fn connectImpl(gpa: Allocator, io: Io, params: conninfo.Params, err_out: *db.Err
         },
         .port = port,
         .unix_path = unix_path,
+        .ssl = params.ssl,
     };
     unowned_unix_path = null;
 
-    negotiateTlsImpl(self, params, host) catch |err| {
+    if (unix_path == null) negotiateTls(t, params.ssl, host, &self.err) catch |err| {
         switch (err) {
             error.OutOfMemory => {},
             else => err_out.set(gpa, "{s}", .{self.err.slice()}),
@@ -612,27 +626,27 @@ fn connectImpl(gpa: Allocator, io: Io, params: conninfo.Params, err_out: *db.Err
     };
 }
 
-fn negotiateTlsImpl(self: *Pg, params: conninfo.Params, host: []const u8) !void {
-    if (params.ssl == .disable or self.unix_path != null) return;
+fn negotiateTls(t: *Transport, ssl: conninfo.SslMode, host: []const u8, err_text: *db.ErrorText) !void {
+    if (ssl == .disable) return;
     var req: [8]u8 = undefined;
     std.mem.writeInt(u32, req[0..4], 8, .big);
     std.mem.writeInt(u32, req[4..8], ssl_request_code, .big);
-    try self.t.writer().writeAll(&req);
-    try self.t.flush();
-    switch (try self.t.reader().takeByte()) {
+    try t.writer().writeAll(&req);
+    try t.flush();
+    switch (try t.reader().takeByte()) {
         'S' => {
             var diag: []const u8 = "";
-            self.t.startTls(host, params.ssl, &diag) catch |err| {
-                self.err.set(self.gpa, "TLS handshake failed: {s}", .{diag});
+            t.startTls(host, ssl, &diag) catch |err| {
+                err_text.set(t.gpa, "TLS handshake failed: {s}", .{diag});
                 return err;
             };
         },
-        'N' => if (params.ssl.requiresTls()) {
-            self.err.set(self.gpa, "server does not support SSL, but sslmode=require", .{});
+        'N' => if (ssl.requiresTls()) {
+            err_text.set(t.gpa, "server does not support SSL, but sslmode=require", .{});
             return error.TlsRequired;
         },
         else => {
-            self.err.set(self.gpa, "unexpected answer to SSL request", .{});
+            err_text.set(t.gpa, "unexpected answer to SSL request", .{});
             return error.ProtocolError;
         },
     }
@@ -728,4 +742,40 @@ test "optional PostgreSQL transaction failure timeout and recovery" {
     try std.testing.expectError(error.ConnectionLost, conn.query(a, "select pg_terminate_backend(pg_backend_pid())"));
     try std.testing.expectError(error.ConnectionLost, conn.query(a, "select 1"));
     std.debug.print("\nPostgreSQL integration passed: rollback, timeout recovery, connection loss\n", .{});
+}
+
+test "result allocation failure invalidates the PostgreSQL session" {
+    const a = std.testing.allocator;
+    var transport: Transport = undefined;
+    transport.tls_state = null;
+    var output: [128]u8 = undefined;
+    transport.sock_writer.interface = .fixed(&output);
+    transport.sock_reader.interface = .fixed("T\x00\x00\x00\x06\x00\x01");
+    var pg: Pg = .{ .gpa = a, .io = std.testing.io, .t = &transport, .host = "", .port = 0, .unix_path = null };
+    defer pg.msg.deinit(a);
+    defer pg.err.deinit(a);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.ConnectionLost, Pg.query(&pg, failing.allocator(), "select 1", .{}));
+    try std.testing.expect(failing.has_induced_failure);
+    const sent = transport.writer().end;
+    try std.testing.expectError(error.ConnectionLost, Pg.query(&pg, a, "select 2", .{}));
+    try std.testing.expectEqual(sent, transport.writer().end);
+}
+
+test "cancel of an encrypted PostgreSQL session stops if TLS is refused" {
+    const a = std.testing.allocator;
+    var primary: Transport = undefined;
+    var tls_state: @TypeOf(primary.tls_state.?.*) = undefined;
+    primary.tls_state = &tls_state;
+    var cancel_transport: Transport = undefined;
+    cancel_transport.gpa = a;
+    cancel_transport.tls_state = null;
+    var output: [64]u8 = undefined;
+    for ([_]conninfo.SslMode{ .prefer, .require, .verify_ca, .verify_full }) |mode| {
+        cancel_transport.sock_writer.interface = .fixed(&output);
+        cancel_transport.sock_reader.interface = .fixed("N");
+        var pg: Pg = .{ .gpa = a, .io = std.testing.io, .t = &primary, .host = "localhost", .port = 5432, .unix_path = null, .ssl = mode };
+        pg.sendCancel(&cancel_transport);
+        try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x08\x04\xd2\x16\x2f", cancel_transport.writer().buffered());
+    }
 }

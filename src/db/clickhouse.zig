@@ -27,14 +27,31 @@ const BodySink = struct {
         if (s.builder == null and bytes.len > s.opts.max_bytes -| s.response.body_bytes) return error.ResponseTooLarge;
         s.response.body_bytes += bytes.len;
         if (s.builder == null) return s.response.body.appendSlice(s.gpa, bytes);
+        const tsv = std.mem.eql(u8, s.response.format(), "TabSeparatedWithNames");
         var remaining = bytes;
         while (remaining.len > 0) {
             const b = s.builder.?;
-            if (b.result.columns.len > 0 and b.full(s.opts) and std.mem.eql(u8, s.response.format(), "TabSeparatedWithNames")) {
+            if (b.result.columns.len > 0 and b.full(s.opts) and tsv) {
                 b.result.truncated = true;
                 return;
             }
-            const end = std.mem.indexOfScalar(u8, remaining, '\n') orelse {
+            if (b.result.truncated) return;
+            const delimiter = std.mem.indexOfScalar(u8, remaining, '\n');
+            const segment_len = delimiter orelse remaining.len;
+            const header = tsv and b.result.columns.len == 0;
+            const available = s.opts.max_bytes -| b.stored_bytes;
+            // Each decoded TSV byte occupies at most two wire bytes.
+            const limit = if (header) (db.QueryOptions{}).max_bytes else if (tsv) available *| 2 else available;
+            if (segment_len > limit -| s.line.items.len) {
+                if (header) return error.HeaderTooLarge;
+                if (!tsv and b.result.columns.len == 0) try b.setColumns(try b.allocator().dupe([]const u8, &.{"output"}));
+                while (s.pending_empty > 0 and !b.full(s.opts)) : (s.pending_empty -= 1) try s.rawRow("");
+                s.pending_empty = 0;
+                b.result.truncated = true;
+                s.line.clearRetainingCapacity();
+                return;
+            }
+            const end = delimiter orelse {
                 try s.line.appendSlice(s.gpa, remaining);
                 return;
             };
@@ -50,7 +67,7 @@ const BodySink = struct {
     }
 
     fn finish(s: *BodySink) !void {
-        if (s.builder == null) return;
+        if (s.builder == null or s.builder.?.result.truncated) return;
         if (s.line.items.len > 0) try s.consumeLine(s.line.items);
         // Raw FORMAT output historically ignores trailing newlines.
         if (s.pending_empty > 0 and s.builder.?.rows.items.len == 0) try s.rawRow("");
@@ -60,7 +77,7 @@ const BodySink = struct {
         const b = s.builder.?;
         var row = (try b.allocRow(1, line.len, s.opts)) orelse return;
         row.put(0, line);
-        try b.addRow(row.row, s.opts);
+        try b.commitRow(row);
     }
 
     fn consumeLine(s: *BodySink, line: []const u8) !void {
@@ -87,7 +104,7 @@ const BodySink = struct {
         var row = (try b.allocRow(ncols, value_bytes, s.opts)) orelse return;
         fields.reset();
         for (0..ncols) |i| putField(&row, i, fields.next() orelse "");
-        try b.addRow(row.row, s.opts);
+        try b.commitRow(row);
     }
 };
 
@@ -230,6 +247,10 @@ const Ch = struct {
                 return error.ConnectionLost;
             },
             error.ConnectFailed => return error.ConnectionLost,
+            error.HeaderTooLarge => {
+                self.err.set(self.gpa, "ClickHouse column header exceeds {d} bytes", .{(db.QueryOptions{}).max_bytes});
+                return error.QueryFailed;
+            },
             error.ResponseTooLarge => {
                 self.err.set(self.gpa, "ClickHouse response exceeds {d} bytes", .{opts.max_bytes});
                 return error.QueryFailed;
@@ -755,4 +776,23 @@ test "keep-alive timeout" {
 test "summary" {
     try testing.expectEqual(@as(?u64, 3), summaryNumber("{\"read_rows\":\"0\",\"written_rows\":\"3\"}", "written_rows"));
     try testing.expectEqual(@as(?u64, null), summaryNumber("{}", "written_rows"));
+}
+
+test "oversized fragmented data line is drained within a fixed scratch budget" {
+    const a = std.testing.allocator;
+    var scratch: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var resp: Ch.Response = .{ .status = 200 };
+    defer resp.deinit(a);
+    var builder = db.ResultBuilder.init(a);
+    defer builder.deinit();
+    var sink: BodySink = .{ .gpa = fixed.allocator(), .response = &resp, .builder = &builder, .opts = .{ .max_bytes = 40 } };
+    defer sink.line.deinit(fixed.allocator());
+    try sink.feed("ok\n");
+    for (0..1000) |_| try sink.feed("abcdefgh");
+    try sink.feed("\nend\n");
+    try sink.finish();
+    try std.testing.expect(builder.result.truncated);
+    try std.testing.expectEqual(@as(usize, 1), builder.rows.items.len);
+    try std.testing.expectEqualStrings("ok", builder.rows.items[0][0].?);
 }

@@ -114,6 +114,7 @@ confirm_delete: ?[]const u8 = null,
 chooser: ?struct { sel: usize = 0, top: usize = 0 } = null,
 
 local_filter: std.ArrayList(u8) = .empty,
+sorted_indices: std.ArrayList(usize) = .empty,
 local_sort: ?struct { col: usize, desc: bool } = null,
 
 filter_editor: Editor,
@@ -198,6 +199,7 @@ pub fn deinit(tv: *TableView) void {
     tv.gpa.free(tv.title);
     tv.gpa.free(tv.result_database);
     tv.view.deinit(tv.gpa);
+    tv.sorted_indices.deinit(tv.gpa);
     tv.widths.deinit(tv.gpa);
     tv.hidden.deinit(tv.gpa);
     tv.visible.deinit(tv.gpa);
@@ -261,6 +263,10 @@ pub fn setResult(tv: *TableView, result: *db.Result) Allocator.Error!void {
         tv.result.deinit();
         tv.gpa.destroy(tv.result);
     }
+    tv.sorted_indices.clearRetainingCapacity();
+    if (tv.local_sort) |order| if (order.col >= result.columns.len) {
+        tv.local_sort = null;
+    };
     tv.result = result;
     tv.owns_result = true;
     tv.row = 0;
@@ -278,11 +284,18 @@ fn rebuild(tv: *TableView) Allocator.Error!void {
     tv.view.clearRetainingCapacity();
     const needle = tv.local_filter.items;
     const filter = parseLocalFilter(r.columns, needle);
-    for (r.rows, 0..) |row, i| {
-        if (needle.len == 0 or filter.matches(row)) try tv.view.append(tv.gpa, i);
-    }
     if (tv.local_sort) |s| {
-        try sortView(tv.gpa, tv.view.items, r.rows, s.col, s.desc);
+        if (tv.sorted_indices.items.len != r.rows.len) {
+            try tv.sorted_indices.resize(tv.gpa, r.rows.len);
+            errdefer tv.sorted_indices.clearRetainingCapacity();
+            for (tv.sorted_indices.items, 0..) |*index, i| index.* = i;
+            try sortView(tv.gpa, tv.sorted_indices.items, r.rows, s.col, s.desc);
+        }
+        for (tv.sorted_indices.items) |i| {
+            if (needle.len == 0 or filter.matches(r.rows[i])) try tv.view.append(tv.gpa, i);
+        }
+    } else for (r.rows, 0..) |row, i| {
+        if (needle.len == 0 or filter.matches(row)) try tv.view.append(tv.gpa, i);
     }
 
     // Widths depend only on the data, not on filter/sort: computed in computeWidths.
@@ -1264,6 +1277,7 @@ fn toggleSort(tv: *TableView) Allocator.Error!Action {
         return .reload;
     }
     const cc = tv.curCol();
+    tv.sorted_indices.clearRetainingCapacity();
     if (tv.local_sort) |s| {
         tv.local_sort = if (s.col == cc and !s.desc) .{ .col = cc, .desc = true } else if (s.col == cc) null else .{ .col = cc, .desc = false };
     } else {
@@ -2006,4 +2020,29 @@ test "filter completion respects dialect comments and browse rollback restores f
     try std.testing.expectEqual(@as(usize, 51), tv.browse.?.offset);
     tv.revertPendingBrowse();
     try std.testing.expectEqual(@as(usize, 50), tv.browse.?.offset);
+}
+
+test "filtering reuses the full sorted order without allocating" {
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counted.allocator();
+    var result = blk: {
+        var b = db.ResultBuilder.init(a);
+        errdefer b.deinit();
+        try b.setColumns(&.{"value"});
+        try b.addRow(&.{"12"}, .{});
+        try b.addRow(&.{"2"}, .{});
+        try b.addRow(&.{"10"}, .{});
+        break :blk b.finish();
+    };
+    defer result.deinit();
+    const tv = try TableView.init(a, &result, false, "", null, "", null);
+    defer tv.deinit();
+    _ = try tv.toggleSort();
+    try tv.local_filter.append(a, '1');
+    counted.fail_index = counted.alloc_index;
+    try tv.rebuild();
+    try std.testing.expectEqualSlices(usize, &.{ 2, 0 }, tv.view.items);
+    tv.local_filter.clearRetainingCapacity();
+    try tv.rebuild();
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 0 }, tv.view.items);
 }

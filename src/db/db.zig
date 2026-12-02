@@ -49,6 +49,7 @@ pub const Result = struct {
 pub const RowBuffer = struct {
     row: []?[]const u8,
     remaining: []u8,
+    size: usize,
 
     pub fn put(r: *RowBuffer, index: usize, value: ?[]const u8) void {
         const v = value orelse {
@@ -108,12 +109,17 @@ pub const ResultBuilder = struct {
         b.row_chunk = @alignCast(b.row_chunk[stride..]);
         const row = std.mem.bytesAsSlice(?[]const u8, block[0..pointer_bytes]);
         const data = block[pointer_bytes..];
-        return .{ .row = row, .remaining = data };
+        return .{ .row = row, .remaining = data, .size = row_bytes };
     }
 
     pub fn setColumns(b: *ResultBuilder, names: []const []const u8) Allocator.Error!void {
         std.debug.assert(b.rows.items.len == 0);
         b.result.columns = names;
+    }
+
+    pub fn commitRow(b: *ResultBuilder, row: RowBuffer) Allocator.Error!void {
+        try b.rows.append(b.gpa, row.row);
+        b.stored_bytes += row.size - row.remaining.len;
     }
 
     pub fn addRow(b: *ResultBuilder, row: []const ?[]const u8, opts: QueryOptions) Allocator.Error!void {
@@ -168,7 +174,7 @@ test "packed rows preserve nulls and empty values and respect the byte budget" {
     try std.testing.expectEqualStrings("c", row.row[3].?);
     try std.testing.expectEqual(@intFromPtr(row.row.ptr) + 4 * @sizeOf(?[]const u8), @intFromPtr(row.row[0].?.ptr));
     try std.testing.expectEqual(@as(usize, 0), row.remaining.len);
-    try builder.addRow(row.row, .{});
+    try builder.commitRow(row);
     try std.testing.expect((try builder.allocRow(1, 1, .{ .max_bytes = builder.stored_bytes })) == null);
     try std.testing.expectError(error.OutOfMemory, builder.allocRow(std.math.maxInt(usize), 1, .{}));
 }
@@ -189,7 +195,7 @@ test "short results fit in a small allocation budget" {
         row.put(0, "1");
         row.put(1, "日本");
         row.put(2, null);
-        try builder.addRow(row.row, .{});
+        try builder.commitRow(row);
         break :blk builder.finish();
     };
     defer result.deinit();
@@ -208,7 +214,7 @@ test "row chunks bound backing allocations and preserve earlier values" {
         const value: [3]u8 = @splat(@intCast(i % 251));
         var row = (try builder.allocRow(1, value.len, .{})).?;
         row.put(0, &value);
-        try builder.addRow(row.row, .{});
+        try builder.commitRow(row);
     }
     // Count row data separately from growth of the array of row references.
     try std.testing.expect(counted.allocations <= 4);
@@ -231,7 +237,7 @@ test "row chunks respect small limits and accept values larger than a chunk" {
         defer builder.deinit();
         var row = (try builder.allocRow(1, 1, opts)).?;
         row.put(0, "x");
-        try builder.addRow(row.row, opts);
+        try builder.commitRow(row);
         try std.testing.expect((try builder.allocRow(1, 1, opts)) == null);
         try std.testing.expectEqualStrings("x", builder.rows.items[0][0].?);
     }
@@ -240,7 +246,7 @@ test "row chunks respect small limits and accept values larger than a chunk" {
     const value: [64 * 1024 + 1]u8 = @splat('x');
     var row = (try builder.allocRow(1, value.len, .{})).?;
     row.put(0, &value);
-    try builder.addRow(row.row, .{});
+    try builder.commitRow(row);
     try std.testing.expectEqualStrings(&value, builder.rows.items[0][0].?);
 }
 
@@ -458,7 +464,7 @@ test "resetResult releases row memory and restores the byte budget" {
     try b.setColumns(&.{"a"});
     var row1 = (try b.allocRow(1, 4, opts)).?;
     row1.put(0, "1234");
-    try b.addRow(row1.row, opts);
+    try b.commitRow(row1);
     try std.testing.expect(b.full(opts));
 
     b.resetResult();
@@ -467,7 +473,7 @@ test "resetResult releases row memory and restores the byte budget" {
     try std.testing.expect(!b.full(opts));
     var row2 = (try b.allocRow(1, 2, opts)).?;
     row2.put(0, "ok");
-    try b.addRow(row2.row, opts);
+    try b.commitRow(row2);
     var res = b.finish();
     defer res.deinit();
     try std.testing.expect(!res.truncated);
@@ -482,7 +488,7 @@ fn buildOwnedRows(a: Allocator) !void {
     for (0..1000) |_| {
         var row = (try builder.allocRow(1, 3, .{})).?;
         row.put(0, "123");
-        try builder.addRow(row.row, .{});
+        try builder.commitRow(row);
     }
     var result = builder.finish();
     defer result.deinit();

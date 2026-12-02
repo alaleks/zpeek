@@ -282,12 +282,13 @@ const My = struct {
             return error.ConnectionLost;
         }
         return self.runQuery(gpa, sql, opts) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
             error.QueryFailed => return error.QueryFailed,
             error.Canceled => return error.Canceled,
             else => {
                 self.broken = true;
-                if (self.t.read_timed_out) {
+                if (err == error.OutOfMemory) {
+                    self.err.set(self.gpa, "out of memory while reading query response; connection discarded", .{});
+                } else if (self.t.read_timed_out) {
                     self.err.set(self.gpa, "database response timed out after 300 s", .{});
                 } else {
                     self.err.set(self.gpa, "connection lost: {t}", .{err});
@@ -350,6 +351,10 @@ const My = struct {
                     try b.setColumns(names);
                     // rows
                     while (true) {
+                        if (b.full(opts) and try discardDataRow(self.t.reader(), &self.seq)) {
+                            b.result.truncated = true;
+                            continue;
+                        }
                         const p = try self.readPacket();
                         if (p.len > 0 and p[0] == 0xFE and p.len < 9) {
                             var er: Io.Reader = .fixed(p[1..]);
@@ -362,10 +367,6 @@ const My = struct {
                             self.setServerError(p);
                             failure = if (p.len >= 3 and std.mem.readInt(u16, p[1..3], .little) == 1317) error.Canceled else error.QueryFailed;
                             break;
-                        }
-                        if (b.full(opts)) {
-                            b.result.truncated = true;
-                            continue;
                         }
                         var rr: Io.Reader = .fixed(p);
                         const value_bytes = try dataRowBytes(rr, ncols);
@@ -380,7 +381,7 @@ const My = struct {
                                 row.put(i, try rr.take(len));
                             }
                         }
-                        try b.addRow(row.row, opts);
+                        try b.commitRow(row);
                     }
                     const n = b.rows.items.len;
                     b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ n, if (b.result.truncated) "+" else "", if (n == 1) "" else "s" });
@@ -500,6 +501,33 @@ test "query packet parts preserve continuation boundaries without a combined SQL
         } else try std.testing.expectEqual(@as(u8, 255), seq);
         try std.testing.expectError(error.EndOfStream, reader.takeByte());
     }
+}
+
+/// Leave EOF and ERR packets intact for the regular protocol decoder.
+fn discardDataRow(r: *Io.Reader, seq: *u8) My.Error!bool {
+    const header = try r.peek(4);
+    var len: usize = std.mem.readInt(u24, header[0..3], .little);
+    if (len == 0) return error.ProtocolError;
+    const lead = (try r.peek(5))[4];
+    if (lead == 0xff or (lead == 0xfe and len < 9)) return false;
+    var total: usize = 0;
+    while (true) {
+        const part = try r.takeArray(4);
+        len = std.mem.readInt(u24, part[0..3], .little);
+        seq.* = part[3] +% 1;
+        total = try checkedLogicalPacketEnd(total, len);
+        try r.discardAll(len);
+        if (len < 0xffffff) return true;
+    }
+}
+
+test "discarding a MySQL data row leaves its terminator unread" {
+    var r: Io.Reader = .fixed("\x02\x00\x00\x04\x01x\x05\x00\x00\x05\xfe\x00\x00\x00\x00");
+    var seq: u8 = 4;
+    try std.testing.expect(try discardDataRow(&r, &seq));
+    try std.testing.expectEqual(@as(u8, 5), seq);
+    try std.testing.expect(!try discardDataRow(&r, &seq));
+    try std.testing.expectEqual(@as(u8, 5), try r.takeByte());
 }
 
 fn checkedLogicalPacketEnd(start: usize, len: usize) error{StreamTooLong}!usize {
@@ -803,4 +831,22 @@ test "rsaEncryptPassword rejects empty bitstring without panicking" {
     defer a.free(pem);
     const nonce: [20]u8 = @splat(0);
     try std.testing.expectError(error.InvalidKey, rsaEncryptPassword(a, std.testing.io, pem, "pw", &nonce));
+}
+
+test "result allocation failure invalidates the MySQL session" {
+    const a = std.testing.allocator;
+    var transport: Transport = undefined;
+    transport.tls_state = null;
+    var output: [128]u8 = undefined;
+    transport.sock_writer.interface = .fixed(&output);
+    transport.sock_reader.interface = .fixed("\x01\x00\x00\x01\x01");
+    var my: My = .{ .gpa = a, .io = std.testing.io, .t = &transport, .params = .{ .kind = .mysql }, .params_arena = .init(a) };
+    defer my.buf.deinit(a);
+    defer my.err.deinit(a);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.ConnectionLost, My.query(&my, failing.allocator(), "select 1", .{}));
+    try std.testing.expect(failing.has_induced_failure);
+    const sent = transport.writer().end;
+    try std.testing.expectError(error.ConnectionLost, My.query(&my, a, "select 2", .{}));
+    try std.testing.expectEqual(sent, transport.writer().end);
 }

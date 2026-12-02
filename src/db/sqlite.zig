@@ -25,6 +25,10 @@ const Sqlite = struct {
         var builder: db.ResultBuilder = .init(gpa);
         errdefer builder.deinit();
 
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) {
+            self.err.set(self.gpa, "SQL contains a NUL byte", .{});
+            return error.QueryFailed;
+        }
         var rest = sql;
         var ran_any = false;
         while (true) {
@@ -39,6 +43,11 @@ const Sqlite = struct {
                 return if ((rc & 0xff) == c.SQLITE_INTERRUPT) error.Canceled else error.QueryFailed;
             }
             const consumed = @intFromPtr(tail) - @intFromPtr(rest.ptr);
+            if (consumed == 0) {
+                if (stmt) |s| _ = c.sqlite3_finalize(s);
+                self.err.set(self.gpa, "SQLite did not consume the SQL input", .{});
+                return error.QueryFailed;
+            }
             rest = rest[consumed..];
             const s = stmt orelse continue; // comment-only input
             defer _ = c.sqlite3_finalize(s);
@@ -87,7 +96,7 @@ const Sqlite = struct {
                 break;
             };
             for (0..ncols) |i| putColumn(&row, s, i);
-            try b.addRow(row.row, opts);
+            try b.commitRow(row);
         }
 
         if (ncols > 0) {
@@ -539,4 +548,16 @@ test "SQLite releases discarded results before allocating the next result" {
     try std.testing.expectEqual(@as(usize, 1), result.rows.len);
     try std.testing.expectEqualStrings("ok", result.rows[0][0].?);
     try std.testing.expect(result.capacity() < 16 * 1024);
+}
+
+test "embedded NUL rejects the whole SQLite batch" {
+    const a = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    defer conn.close();
+    try std.testing.expectError(error.QueryFailed, conn.query(a, "create table t(x);\x00select 1"));
+    var result = try conn.query(a, "select count(*) from sqlite_schema where name='t'");
+    defer result.deinit();
+    try std.testing.expectEqualStrings("0", result.rows[0][0].?);
 }

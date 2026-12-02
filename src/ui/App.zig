@@ -43,6 +43,7 @@ const Event = union(enum) {
     paste: []const u8,
     focus_in,
     job_done,
+    cancel_done,
     tick,
 };
 
@@ -153,7 +154,10 @@ const Job = struct {
     started: Io.Timestamp,
     future: Io.Future(void) = undefined,
     cancel_requested: std.atomic.Value(bool) = .init(false),
+    cancel_future: ?Io.Future(bool) = null,
+    query_finished: bool = false,
     timed_out: bool = false,
+    cancel_uncertain: bool = false,
     connection_lost: bool = false,
 };
 
@@ -444,7 +448,14 @@ fn handleEventInner(app: *App, event: Event) !void {
                 }
             }
         },
-        .job_done => app.finishJob(),
+        .job_done => if (app.job) |job| {
+            job.query_finished = true;
+            if (job.cancel_future == null) app.finishJob();
+        },
+        .cancel_done => if (app.job) |job| {
+            app.joinCancel(job);
+            if (job.query_finished) app.finishJob();
+        },
         .paste_start => app.pasting = true,
         .paste_end => {
             app.pasting = false;
@@ -2401,13 +2412,33 @@ fn startJob(app: *App, job: *Job) !void {
 
 fn cancelJob(app: *App, timed_out: bool) void {
     const job = app.job orelse return;
+    if (job.cancel_requested.swap(true, .acq_rel)) return;
     job.timed_out = timed_out;
-    job.cancel_requested.store(true, .release);
     if (job.kind == .connect) {
         job.future.cancel(app.io);
     } else if (app.conn) |conn| {
-        conn.cancel();
+        if (conn.kind == .sqlite) return conn.cancel();
+        job.cancel_future = app.io.concurrent(cancelTask, .{ app, conn }) catch {
+            app.transcript.addMessage(.err, "cannot start cancellation worker; remaining statements will be skipped", .{}) catch {};
+            return;
+        };
     }
+}
+
+fn cancelTask(app: *App, conn: db.Connection) bool {
+    defer _ = app.loop.postEvent(.cancel_done) catch {};
+    const Race = union(enum) { finished: void, timeout: Io.Cancelable!void };
+    var buffer: [2]Race = undefined;
+    var race: Io.Select(Race) = .init(app.io, &buffer);
+    defer race.cancelDiscard();
+    race.concurrent(.timeout, Io.sleep, .{ app.io, Io.Duration.fromSeconds(5), .awake }) catch return false;
+    race.concurrent(.finished, db.Connection.cancel, .{conn}) catch return false;
+    return (race.await() catch return false) == .finished;
+}
+
+fn joinCancel(app: *App, job: *Job) void {
+    if (job.cancel_future) |*future| job.cancel_uncertain = !future.await(app.io);
+    job.cancel_future = null;
 }
 
 fn destroyJob(app: *App, job: *Job) void {
@@ -2423,6 +2454,7 @@ fn stopJob(app: *App) void {
     // A worker may be blocked posting completion to a full event queue.
     app.loop.queue.close(error.Closed);
     app.cancelJob(false);
+    app.joinCancel(job);
     job.future.await(app.io);
     app.job = null;
     app.busy.store(false, .release);
@@ -2502,7 +2534,7 @@ fn jobTask(app: *App, job: *Job) void {
                 },
             };
             job.outcomes.append(a, outcome) catch return;
-            if (job.stop_on_error or outcome == .canceled) return;
+            if (job.connection_lost or job.stop_on_error or outcome == .canceled) return;
         }
     }
 }
@@ -2777,6 +2809,7 @@ test "read-only connections refuse writes before running them" {
 test "query jobs honor cancellation and stop after connection loss" {
     const Fake = struct {
         calls: usize = 0,
+        allow_cancel: Io.Event = .unset,
         canceled: bool = false,
         closed: bool = false,
 
@@ -2799,6 +2832,7 @@ test "query jobs honor cancellation and stop after connection loss" {
 
         fn cancel(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.allow_cancel.waitUncancelable(std.testing.io);
             self.canceled = true;
         }
 
@@ -2837,10 +2871,16 @@ test "query jobs honor cancellation and stop after connection loss" {
         app.job = job;
         app.cancelJob(false);
         app.jobTask(job);
+        const done = (try app.loop.tryEvent()).?;
+        try std.testing.expect(done == .job_done);
+        try app.handleEvent(done);
+        try std.testing.expect(app.job == job);
+        fake.allow_cancel.set(app.io);
+        app.joinCancel(job);
         try std.testing.expect(fake.canceled);
         try std.testing.expectEqual(@as(usize, 0), fake.calls);
         try std.testing.expect(job.outcomes.items[0] == .canceled);
-        try std.testing.expect((try app.loop.tryEvent()).? == .job_done);
+        try std.testing.expect((try app.loop.tryEvent()).? == .cancel_done);
         app.job = null;
     }
 
@@ -3000,7 +3040,7 @@ fn finishJob(app: *App) void {
     app.processJob(job) catch |err| {
         app.transcript.addMessage(.err, "internal error: {t}", .{err}) catch {};
     };
-    if (job.connection_lost) {
+    if (job.connection_lost or job.cancel_uncertain) {
         if (app.conn_params) |params| {
             if (app.job == null) {
                 app.startConnect(app.conn_name, params) catch |err| {
