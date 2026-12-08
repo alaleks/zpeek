@@ -111,6 +111,16 @@ pub fn handleKey(p: *Picker, key: vaxis.Key) Allocator.Error!Action {
     return .none;
 }
 
+pub fn scrollBy(p: *Picker, delta: isize) void {
+    const n = p.matches.items.len;
+    if (n == 0) return;
+    if (delta < 0) {
+        p.selected -|= @intCast(-delta);
+    } else {
+        p.selected = @min(p.selected + @as(usize, @intCast(delta)), n - 1);
+    }
+}
+
 pub fn draw(p: *Picker, win: vaxis.Window, a: Allocator) Allocator.Error!void {
     const w: u16 = @min(win.width -| 4, 90);
     const preview_rows: u16 = if (p.purpose == .query or p.purpose == .history or p.purpose == .confirm_sql) @min(6, win.height -| 12) else 0;
@@ -133,6 +143,7 @@ pub fn draw(p: *Picker, win: vaxis.Window, a: Allocator) Allocator.Error!void {
         .{ .text = p.query.items },
     }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
     box.showCursor(@intCast(@min(1 + render.displayWidth(prompt) + render.displayWidth(p.query.items), box.width -| 1)), 1);
+    box.setCursorShape(.beam);
 
     if (visible > 0) {
         if (p.selected < p.top) p.top = p.selected;
@@ -159,7 +170,8 @@ pub fn draw(p: *Picker, win: vaxis.Window, a: Allocator) Allocator.Error!void {
         }
     }
     var label_w: usize = 0;
-    for (p.matches.items) |m| label_w = @max(label_w, render.displayWidth(p.items[m].label));
+    const shown = p.matches.items[p.top..@min(p.top + visible, p.matches.items.len)];
+    for (shown) |m| label_w = @max(label_w, render.displayWidth(p.items[m].label));
     label_w = @min(label_w, w / 2);
 
     for (p.matches.items[p.top..], 0..) |m, i| {

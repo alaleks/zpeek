@@ -42,6 +42,7 @@ const Event = union(enum) {
     paste_end,
     paste: []const u8,
     focus_in,
+    focus_out,
     job_done,
     cancel_done,
     tick,
@@ -53,6 +54,7 @@ const Loop = vaxis.Loop(Event);
 const console_row_limit = 10_000;
 const history_limit = 1000;
 const connect_job_timeout_ms = 30_000;
+const notify_threshold_ms = 5_000;
 
 const commands = [_]complete.Command{
     .{ .name = "/help", .help = "show commands and keys", .aliases = &.{"/?"} },
@@ -169,11 +171,18 @@ config_arena: ?std.heap.ArenaAllocator = null,
 config_edit: ?ConfigEdit = null,
 
 tty: vaxis.Tty = undefined,
-tty_buf: [4096]u8 = undefined,
+tty_buf: [16384]u8 = undefined,
+tty_active: bool = false,
 vx: vaxis.Vaxis = undefined,
 loop: Loop = undefined,
 
 running: bool = true,
+dirty: bool = true,
+focused: bool = true,
+pending_winsize: ?vaxis.Winsize = null,
+title_buf: [128]u8 = undefined,
+title_len: usize = 0,
+progress_shown: bool = false,
 mode: Mode = .console,
 editor: Editor,
 transcript: Transcript,
@@ -235,6 +244,8 @@ pub fn run(opts: Options) !void {
 
     app.tty = try vaxis.Tty.init(app.io, &app.tty_buf);
     defer app.tty.deinit();
+    app.tty_active = true;
+    defer app.tty_active = false;
     const writer = app.tty.writer();
 
     app.vx = try vaxis.init(app.io, app.gpa, app.env, .{
@@ -242,6 +253,7 @@ pub fn run(opts: Options) !void {
         .system_clipboard_allocator = app.gpa,
     });
     defer app.vx.deinit(app.gpa, app.tty.writer());
+    defer app.setProgress(false);
 
     app.loop = .init(app.io, &app.tty, &app.vx);
     try app.loop.installResizeHandler();
@@ -253,10 +265,10 @@ pub fn run(opts: Options) !void {
 
     try app.vx.enterAltScreen(writer);
     try app.vx.setBracketedPaste(writer, true);
-    try app.vx.setMouseMode(writer, true);
-    try app.vx.setTitle(writer, "zpeek");
+    app.syncTitle();
     try writer.flush();
-    try app.vx.queryTerminal(writer, .fromSeconds(1));
+    try app.vx.queryTerminal(writer, .fromMilliseconds(250));
+    try app.vx.setMouseMode(writer, true);
     // RGB colors as `38;2;r;g;b`: the colon form vaxis uses by default is not
     // understood by several terminals (Zed, Terminal.app, …), which then print
     // the parameters as text and shift the layout.
@@ -277,6 +289,14 @@ pub fn run(opts: Options) !void {
             try app.handleEvent(ev);
         }
         if (!app.running) break;
+        if (app.pending_winsize) |ws| {
+            app.pending_winsize = null;
+            try app.vx.resize(app.gpa, writer, ws);
+            app.dirty = true;
+        }
+        app.syncTitle();
+        if (!app.dirty) continue;
+        app.dirty = false;
         if (app.table_view == null or app.table_view.?.owns_result) {
             app.transcript.compact() catch {}; // only frees memory; keeping rows is safe
             app.transcript.prune();
@@ -321,11 +341,42 @@ fn deinit(app: *App) void {
 
 fn tickerTask(app: *App) void {
     while (true) {
-        app.io.sleep(.fromMilliseconds(250), .awake) catch return;
+        app.io.sleep(.fromMilliseconds(120), .awake) catch return;
         if (app.busy.load(.acquire)) {
             _ = app.loop.tryPostEvent(.tick) catch return;
         }
     }
+}
+
+fn formatTitle(app: *const App, buf: []u8) []const u8 {
+    if (app.conn_name.len == 0) return "zpeek";
+    if (app.mode == .table) {
+        if (app.table_view) |tv| {
+            if (tv.browse) |b| {
+                return std.fmt.bufPrint(buf, "zpeek · {s} · {s}", .{ app.conn_name, b.table }) catch "zpeek";
+            }
+        }
+    }
+    return std.fmt.bufPrint(buf, "zpeek · {s}", .{app.conn_name}) catch "zpeek";
+}
+
+fn syncTitle(app: *App) void {
+    if (!app.tty_active) return;
+    var buf: [128]u8 = undefined;
+    const title = app.formatTitle(&buf);
+    if (std.mem.eql(u8, app.title_buf[0..app.title_len], title)) return;
+    @memcpy(app.title_buf[0..title.len], title);
+    app.title_len = title.len;
+    app.vx.setTitle(app.tty.writer(), title) catch {};
+}
+
+fn setProgress(app: *App, active: bool) void {
+    if (!app.tty_active or app.progress_shown == active) return;
+    app.progress_shown = active;
+    const seq = if (active) "\x1b]9;4;3;0\x1b\\" else "\x1b]9;4;0;0\x1b\\";
+    const writer = app.tty.writer();
+    writer.writeAll(seq) catch return;
+    writer.flush() catch {};
 }
 
 /// History lives in $XDG_STATE_HOME/zpeek/history (default ~/.local/state),
@@ -437,9 +488,10 @@ fn handleEvent(app: *App, event: Event) !void {
 
 fn handleEventInner(app: *App, event: Event) !void {
     switch (event) {
-        .winsize => |ws| try app.vx.resize(app.gpa, app.tty.writer(), ws),
+        .winsize => |ws| app.pending_winsize = ws,
         .tick => {
             app.spinner +%= 1;
+            app.dirty = true;
             if (app.job) |job| {
                 if (job.kind == .connect and !job.cancel_requested.load(.acquire) and
                     job.started.untilNow(app.io, .awake).toMilliseconds() >= connect_job_timeout_ms)
@@ -450,19 +502,23 @@ fn handleEventInner(app: *App, event: Event) !void {
         },
         .job_done => if (app.job) |job| {
             job.query_finished = true;
+            app.dirty = true;
             if (job.cancel_future == null) app.finishJob();
         },
         .cancel_done => if (app.job) |job| {
             app.joinCancel(job);
+            app.dirty = true;
             if (job.query_finished) app.finishJob();
         },
         .paste_start => app.pasting = true,
         .paste_end => {
             app.pasting = false;
             app.closePopup();
+            app.dirty = true;
         },
         .paste => |text| {
             defer app.gpa.free(text);
+            app.dirty = true;
             if (app.config_edit) |*edit| edit.discard_armed = false;
             if (app.picker) |p| {
                 _ = try p.handleKey(.{ .codepoint = 0, .text = text });
@@ -478,9 +534,13 @@ fn handleEventInner(app: *App, event: Event) !void {
                 app.table_view.?.completion.clearRetainingCapacity();
             }
         },
-        .focus_in => {},
+        .focus_in => app.focused = true,
+        .focus_out => app.focused = false,
         .mouse => |m| try app.handleMouse(m),
-        .key_press => |key| try app.handleKey(key),
+        .key_press => |key| {
+            app.dirty = true;
+            try app.handleKey(key);
+        },
     }
 }
 
@@ -549,19 +609,58 @@ fn handleMouse(app: *App, m: vaxis.Mouse) !void {
     if (m.button == .right and m.type == .press and app.filterEditor() != null) {
         return app.vx.requestSystemClipboard(app.tty.writer());
     }
-    const delta: isize = switch (m.button) {
-        .wheel_up => -3,
-        .wheel_down => 3,
+    var vertical: isize = 0;
+    var horizontal: isize = 0;
+    switch (m.button) {
+        .wheel_up => if (m.mods.shift) {
+            horizontal = -1;
+        } else {
+            vertical = -3;
+        },
+        .wheel_down => if (m.mods.shift) {
+            horizontal = 1;
+        } else {
+            vertical = 3;
+        },
+        .wheel_left => horizontal = -1,
+        .wheel_right => horizontal = 1,
         else => return,
-    };
+    }
     switch (app.mode) {
-        .console => app.transcript.scrollBy(-delta, app.transcriptHeight()),
+        .console => if (vertical != 0) {
+            const before = app.transcript.scroll;
+            app.transcript.scrollBy(-vertical, app.transcriptHeight());
+            if (app.transcript.scroll != before) app.dirty = true;
+        },
         .table => if (app.table_view) |tv| {
             if (app.table_description) |*description| {
-                if (!description.layout_dirty) description.scrollBy(-delta, app.table_description_height);
-            } else if (delta < 0) tv.row -|= 3 else tv.row = @min(tv.row + 3, tv.view.items.len -| 1);
+                if (vertical != 0 and !description.layout_dirty) {
+                    const before = description.scroll;
+                    description.scrollBy(-vertical, app.table_description_height);
+                    if (description.scroll != before) app.dirty = true;
+                }
+            } else if (tv.scrollWheel(vertical, horizontal)) {
+                app.dirty = true;
+            }
         },
-        .picker, .config => {},
+        .picker => if (app.picker) |p| {
+            if (vertical != 0) {
+                const before = p.selected;
+                p.scrollBy(vertical);
+                if (p.selected != before) app.dirty = true;
+            }
+        },
+        .config => if (app.config_edit) |*edit| {
+            if (edit.show_help and vertical != 0) {
+                const before = edit.help_top;
+                if (vertical < 0) {
+                    edit.help_top -|= @intCast(-vertical);
+                } else {
+                    edit.help_top = @min(edit.help_top + @as(usize, @intCast(vertical)), config_help.len - 1);
+                }
+                if (edit.help_top != before) app.dirty = true;
+            }
+        },
     }
 }
 
@@ -737,9 +836,9 @@ fn handleKey(app: *App, key: vaxis.Key) !void {
         e.wordLeft();
     } else if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches('f', .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
         e.wordRight();
-    } else if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
+    } else if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.left, .{ .super = true })) {
         e.home();
-    } else if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
+    } else if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true }) or key.matches(vaxis.Key.right, .{ .super = true })) {
         e.end();
     } else if (key.matches(vaxis.Key.backspace, .{}) or key.matches('h', .{ .ctrl = true })) {
         e.backspace();
@@ -747,7 +846,7 @@ fn handleKey(app: *App, key: vaxis.Key) !void {
         e.deleteWordLeft();
     } else if (key.matches(vaxis.Key.delete, .{})) {
         e.deleteForward();
-    } else if (key.matches('u', .{ .ctrl = true })) {
+    } else if (key.matches('u', .{ .ctrl = true }) or key.matches(vaxis.Key.backspace, .{ .super = true })) {
         e.killToLineStart();
     } else if (key.matches('k', .{ .ctrl = true })) {
         e.killToLineEnd();
@@ -2402,10 +2501,12 @@ fn startJob(app: *App, job: *Job) !void {
     errdefer app.stopTicker();
     app.job = job;
     app.busy.store(true, .release);
+    app.setProgress(true);
     job.started = .now(app.io, .awake);
     job.future = app.io.concurrent(jobTask, .{ app, job }) catch |err| {
         app.job = null;
         app.busy.store(false, .release);
+        app.setProgress(false);
         return err;
     };
 }
@@ -2458,6 +2559,7 @@ fn stopJob(app: *App) void {
     job.future.await(app.io);
     app.job = null;
     app.busy.store(false, .release);
+    app.setProgress(false);
     app.destroyJob(job);
 }
 
@@ -3032,14 +3134,20 @@ test "SQL batch budgets include retained arenas and skip subsequent writes" {
 
 fn finishJob(app: *App) void {
     const job = app.job orelse return;
+    const elapsed_ms = job.started.untilNow(app.io, .awake).toMilliseconds();
+    const notify_done = !app.focused and app.tty_active and job.kind != .cache and elapsed_ms >= notify_threshold_ms;
     app.stopTicker();
     job.future.await(app.io);
     app.job = null;
     app.busy.store(false, .release);
+    app.setProgress(false);
     defer app.destroyJob(job);
     app.processJob(job) catch |err| {
         app.transcript.addMessage(.err, "internal error: {t}", .{err}) catch {};
     };
+    if (notify_done) {
+        app.vx.notify(app.tty.writer(), "zpeek", "Query finished") catch {};
+    }
     if (job.connection_lost or job.cancel_uncertain) {
         if (app.conn_params) |params| {
             if (app.job == null) {
@@ -3853,6 +3961,7 @@ fn draw(app: *App) !void {
     const win = app.vx.window();
     win.clear();
     win.hideCursor();
+    win.setCursorShape(.default);
     if (win.width < 20 or win.height < 8) {
         _ = win.printSegment(.{ .text = "terminal too small" }, .{});
         return;
@@ -3895,6 +4004,7 @@ fn draw(app: *App) !void {
         const cursor = app.drawInput(box);
         if (app.popup) |*p| try app.drawPopup(a, box, p, cursor.row, cursor.col);
         box.showCursor(cursor.col, cursor.row);
+        box.setCursorShape(.beam);
         if (app.config_edit.?.message) |message| {
             _ = win.print(&.{.{ .text = message, .style = theme.warn }}, .{ .row_offset = win.height - 2, .wrap = .none });
         }
@@ -3962,6 +4072,7 @@ fn draw(app: *App) !void {
         if (app.picker) |pk| try pk.draw(win, a);
     } else {
         box.showCursor(cursor.col, cursor.row);
+        box.setCursorShape(.beam);
     }
 }
 
@@ -4310,4 +4421,65 @@ test "table mode Ctrl+C marks job canceled and failed browse reload reverts filt
     app.job = fake_job;
     try app.handleTableKey(.{ .codepoint = 'c', .mods = .{ .ctrl = true } });
     try std.testing.expect(fake_job.cancel_requested.load(.acquire));
+}
+
+test "winsize coalesces, focus tracks dirty state, and title/progress emit OSC sequences" {
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+    };
+    defer app.deinit();
+
+    // Focus events update focused state without marking the frame dirty.
+    app.dirty = false;
+    try app.handleEvent(.focus_out);
+    try std.testing.expect(!app.focused);
+    try std.testing.expect(!app.dirty);
+    try app.handleEvent(.focus_in);
+    try std.testing.expect(app.focused);
+    try std.testing.expect(!app.dirty);
+
+    // Consecutive winsize events coalesce to the latest size.
+    try app.handleEvent(.{ .winsize = .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 } });
+    try app.handleEvent(.{ .winsize = .{ .cols = 120, .rows = 40, .x_pixel = 0, .y_pixel = 0 } });
+    try std.testing.expectEqual(@as(u16, 120), app.pending_winsize.?.cols);
+    try std.testing.expectEqual(@as(u16, 40), app.pending_winsize.?.rows);
+
+    // Picker wheel scrolling moves selection and marks dirty.
+    app.setPicker(try Picker.init(a, .browse, "Tables", &.{ .{ .label = "a" }, .{ .label = "b" }, .{ .label = "c" }, .{ .label = "d" } }, false));
+    app.dirty = false;
+    try app.handleMouse(.{ .button = .wheel_down, .type = .press, .col = 0, .row = 0, .mods = .{} });
+    try std.testing.expectEqual(@as(usize, 3), app.picker.?.selected);
+    try std.testing.expect(app.dirty);
+
+    // Title and OSC 9;4 progress deduplicate repeated writes.
+    app.tty = try vaxis.Tty.init(app.io, &app.tty_buf);
+    defer app.tty.deinit();
+    var output: [512]u8 = undefined;
+    const writer = app.tty.writer();
+    const original_writer = writer.*;
+    writer.* = .fixed(&output);
+    defer writer.* = original_writer;
+    app.vx = try vaxis.init(app.io, a, &env, .{});
+    defer app.vx.deinit(a, writer);
+    app.tty_active = true;
+    defer app.tty_active = false;
+
+    app.conn_name = "prod";
+    app.syncTitle();
+    app.syncTitle();
+    app.setProgress(true);
+    app.setProgress(true);
+    app.setProgress(false);
+    try std.testing.expectEqualStrings("\x1b]2;zpeek · prod\x1b\\\x1b]9;4;3;0\x1b\\\x1b]9;4;0;0\x1b\\", writer.buffered());
 }

@@ -519,6 +519,75 @@ fn currentValue(tv: *const TableView) ?[]const u8 {
     return tv.result.rows[tv.view.items[tv.row]][tv.curCol()];
 }
 
+/// Scrolls the active TableView surface (chooser, detail, FK preview, or grid)
+/// without moving selection unexpectedly when scrolling the grid viewport.
+pub fn scrollWheel(tv: *TableView, vertical: isize, horizontal: isize) bool {
+    if (tv.chooser) |*ch| {
+        const n = tv.result.columns.len;
+        if (n == 0 or vertical == 0) return false;
+        const before = ch.sel;
+        if (vertical < 0) {
+            ch.sel -|= @intCast(-vertical);
+        } else {
+            ch.sel = @min(ch.sel + @as(usize, @intCast(vertical)), n - 1);
+        }
+        return ch.sel != before;
+    }
+    if (tv.detail) {
+        if (vertical == 0) return false;
+        const before = tv.detail_scroll;
+        if (vertical < 0) {
+            tv.detail_scroll -|= @intCast(-vertical);
+        } else {
+            tv.detail_scroll +|= @intCast(vertical);
+        }
+        return tv.detail_scroll != before;
+    }
+    if (tv.fk_result) |r| {
+        const n = r.columns.len;
+        if (n == 0 or vertical == 0) return false;
+        const before = tv.fk_field;
+        if (vertical < 0) {
+            tv.fk_field -|= @intCast(-vertical);
+        } else {
+            tv.fk_field = @min(tv.fk_field + @as(usize, @intCast(vertical)), n - 1);
+        }
+        return tv.fk_field != before;
+    }
+
+    var changed = false;
+    if (vertical != 0 and tv.view.items.len > 0) {
+        const max_top = tv.view.items.len -| tv.page_rows;
+        const old_top = tv.top;
+        const old_row = tv.row;
+        if (vertical < 0) {
+            tv.top -|= @intCast(-vertical);
+        } else {
+            tv.top = @min(tv.top + @as(usize, @intCast(vertical)), max_top);
+        }
+        if (tv.top == old_top) {
+            // Already at top/bottom edge: move selection to edge.
+            if (vertical < 0) tv.row -|= @intCast(-vertical) else tv.row = @min(tv.row + @as(usize, @intCast(vertical)), tv.view.items.len - 1);
+        } else {
+            // Keep selection inside the visible viewport.
+            const max_vis = @min(tv.top + tv.page_rows -| 1, tv.view.items.len - 1);
+            if (tv.row < tv.top) tv.row = tv.top;
+            if (tv.row > max_vis) tv.row = max_vis;
+        }
+        changed = changed or tv.top != old_top or tv.row != old_row;
+    }
+    if (horizontal != 0 and tv.visible.items.len > 0) {
+        const old_col = tv.col;
+        if (horizontal < 0) {
+            tv.col -|= @intCast(-horizontal);
+        } else {
+            tv.col = @min(tv.col + @as(usize, @intCast(horizontal)), tv.visible.items.len - 1);
+        }
+        changed = changed or tv.col != old_col;
+    }
+    return changed;
+}
+
 pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     tv.notice = null;
     if (tv.editing_filter) return tv.handleFilterKey(key);
@@ -696,24 +765,30 @@ fn handleFilterKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
         tv.row = 0;
         tv.top = 0;
         try tv.rebuild();
-    } else if (key.matches(vaxis.Key.backspace, .{})) {
+    } else if (key.matches(vaxis.Key.backspace, .{}) or key.matches('h', .{ .ctrl = true })) {
         e.backspace();
+    } else if (key.matches(vaxis.Key.backspace, .{ .alt = true }) or key.matches('w', .{ .ctrl = true })) {
+        e.deleteWordLeft();
+    } else if (key.matches(vaxis.Key.backspace, .{ .super = true }) or key.matches('u', .{ .ctrl = true })) {
+        e.killToLineStart();
+    } else if (key.matches('k', .{ .ctrl = true })) {
+        e.killToLineEnd();
     } else if (key.matches(vaxis.Key.delete, .{})) {
         e.deleteForward();
-    } else if (key.matches(vaxis.Key.left, .{})) {
-        e.left();
-    } else if (key.matches(vaxis.Key.right, .{})) {
-        e.right();
-    } else if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
+    } else if (key.matches(vaxis.Key.left, .{ .alt = true }) or key.matches('b', .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .ctrl = true })) {
+        e.wordLeft();
+    } else if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches('f', .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
+        e.wordRight();
+    } else if (key.matches(vaxis.Key.left, .{ .super = true }) or key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
         e.home();
-    } else if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
+    } else if (key.matches(vaxis.Key.right, .{ .super = true }) or key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
         e.end();
-    } else if (key.matches('u', .{ .ctrl = true })) {
-        e.killToLineStart();
-    } else if (key.matches('w', .{ .ctrl = true })) {
-        e.deleteWordLeft();
+    } else if (key.matches(vaxis.Key.left, .{}) or key.matches('b', .{ .ctrl = true })) {
+        e.left();
+    } else if (key.matches(vaxis.Key.right, .{}) or key.matches('f', .{ .ctrl = true })) {
+        e.right();
     } else if (key.text) |t| {
-        if (!key.mods.ctrl and !key.mods.alt) try e.insert(t);
+        if (!key.mods.ctrl and !key.mods.super and !(key.mods.alt and t.len == 1)) try e.insert(t);
     }
     return .none;
 }
@@ -1732,6 +1807,7 @@ fn drawFooter(tv: *TableView, a: Allocator, win: vaxis.Window, last_col: usize) 
         _ = win.print(segs.items, .{ .row_offset = 0, .wrap = .none });
         const cursor_col = render.displayWidth(label) + render.displayWidth(text[0..tv.filter_editor.cursor]);
         win.showCursor(@intCast(@min(cursor_col, win.width -| 1)), 0);
+        win.setCursorShape(.beam);
     } else {
         var info: std.ArrayList(u8) = .empty;
         const col_name = if (r.columns.len > 0) r.columns[tv.curCol()] else "";
@@ -2045,4 +2121,40 @@ test "filtering reuses the full sorted order without allocating" {
     tv.local_filter.clearRetainingCapacity();
     try tv.rebuild();
     try std.testing.expectEqualSlices(usize, &.{ 1, 2, 0 }, tv.view.items);
+}
+
+test "scrollWheel moves viewport and supports horizontal scroll and filter shortcuts" {
+    const a = std.testing.allocator;
+    var b = db.ResultBuilder.init(a);
+    errdefer b.deinit();
+    try b.setColumns(&.{ "id", "name", "email" });
+    for (0..12) |i| {
+        var buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try b.addRow(&.{ id, "user", "a@b.c" }, .{});
+    }
+    var result = b.finish();
+    defer result.deinit();
+    const tv = try TableView.init(a, &result, false, "users", null, "", null);
+    defer tv.deinit();
+    tv.page_rows = 4;
+    tv.row = 2;
+
+    // Wheel down scrolls viewport (top) while keeping selection inside visible range.
+    try std.testing.expect(tv.scrollWheel(3, 0));
+    try std.testing.expectEqual(@as(usize, 3), tv.top);
+    try std.testing.expectEqual(@as(usize, 3), tv.row);
+
+    // Horizontal wheel moves column cursor.
+    try std.testing.expect(tv.scrollWheel(0, 1));
+    try std.testing.expectEqual(@as(usize, 1), tv.col);
+
+    // Filter editor supports Alt+Left, Alt+Backspace, and Ctrl+K.
+    _ = try tv.handleKey(.{ .codepoint = '/' });
+    try tv.filter_editor.setText("one two three");
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.left, .mods = .{ .alt = true } });
+    _ = try tv.handleKey(.{ .codepoint = 'k', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("one two ", tv.filter_editor.text());
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.backspace, .mods = .{ .alt = true } });
+    try std.testing.expectEqualStrings("one ", tv.filter_editor.text());
 }

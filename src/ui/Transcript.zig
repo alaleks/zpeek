@@ -65,6 +65,7 @@ scroll: usize = 0,
 total_lines: usize = 0,
 layout_width: u16 = 0,
 layout_dirty: bool = true,
+layout_complete: bool = true,
 retained_bytes: usize = 0,
 
 pub fn init(gpa: Allocator) Transcript {
@@ -88,6 +89,7 @@ pub fn clear(t: *Transcript) void {
     t.scroll = 0;
     t.total_lines = 0;
     t.layout_dirty = true;
+    t.layout_complete = true;
     t.retained_bytes = 0;
 }
 
@@ -129,6 +131,7 @@ pub fn add(t: *Transcript, content: Content) Allocator.Error!void {
     t.retained_bytes +|= e.retained_bytes;
     t.scroll = 0;
     t.layout_dirty = true;
+    t.layout_complete = false;
 }
 
 /// Older results keep only the rows the feed shows: ctrl+o opens just the
@@ -191,6 +194,7 @@ fn compactEntry(t: *Transcript, e: *Entry) Allocator.Error!void {
     e.retained_bytes = bytes;
     t.retained_bytes +|= bytes;
     t.layout_dirty = true;
+    t.layout_complete = false;
 }
 
 test "compact stores previews even for a single large cell and preserves newest result" {
@@ -266,6 +270,7 @@ pub fn prune(t: *Transcript) void {
         oldest.deinit();
         t.gpa.destroy(oldest);
         t.layout_dirty = true;
+        t.layout_complete = false;
     }
 }
 
@@ -346,28 +351,41 @@ pub fn lastResult(t: *const Transcript) ?*db.Result {
 }
 
 pub fn scrollBy(t: *Transcript, delta: isize, viewport: u16) void {
-    const max = t.total_lines -| viewport;
     if (delta < 0) {
         t.scroll -|= @intCast(-delta);
-    } else {
+    } else if (t.layout_complete) {
+        const max = t.total_lines -| viewport;
         t.scroll = @min(t.scroll + @as(usize, @intCast(delta)), max);
+    } else {
+        t.scroll +|= @intCast(delta);
     }
 }
 
 pub fn draw(t: *Transcript, win: vaxis.Window) Allocator.Error!void {
     if (win.height == 0 or win.width == 0) return;
-    if (t.layout_dirty or t.layout_width != win.width) {
-        var total: usize = 0;
-        for (t.entries.items, 0..) |e, i| {
-            try ensureLayout(e, win.width);
-            total += e.layout.len;
-            if (i + 1 < t.entries.items.len and gapAfter(e, t.entries.items[i + 1])) total += 1;
+    if (t.layout_dirty or t.layout_width != win.width or !t.layout_complete) {
+        if (t.layout_width != win.width) {
+            t.layout_width = win.width;
+            t.layout_complete = false;
         }
-        t.total_lines = total;
-        t.layout_width = win.width;
+        const needed = t.scroll +| win.height;
+        var laid_out: usize = 0;
+        var i = t.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = t.entries.items[i];
+            try ensureLayout(e, win.width);
+            laid_out += e.layout.len;
+            if (i + 1 < t.entries.items.len and gapAfter(e, t.entries.items[i + 1])) laid_out += 1;
+            if (laid_out >= needed and i > 0) break;
+        }
+        t.total_lines = laid_out;
+        if (i == 0) t.layout_complete = true;
         t.layout_dirty = false;
     }
-    t.scroll = @min(t.scroll, t.total_lines -| win.height);
+    if (t.layout_complete) {
+        t.scroll = @min(t.scroll, t.total_lines -| win.height);
+    }
 
     // Walk lines from the bottom up and draw those inside the viewport.
     const bottom_skip = t.scroll;
@@ -863,4 +881,35 @@ pub fn spaces(a: Allocator, n: usize) Allocator.Error![]const u8 {
     const s = try a.alloc(u8, n);
     @memset(s, ' ');
     return s;
+}
+
+test "draw lays out only visible bottom entries until scrolled up" {
+    const a = std.testing.allocator;
+    var transcript: Transcript = .init(a);
+    defer transcript.deinit();
+    for (0..30) |_| try transcript.add(.{ .input = "select 1" });
+    var screen = try vaxis.Screen.init(a, .{ .cols = 40, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(a);
+    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 40, .height = 6, .screen = &screen };
+
+    try transcript.draw(win);
+    try std.testing.expect(!transcript.layout_complete);
+    try std.testing.expectEqual(@as(u16, 0), transcript.entries.items[0].layout_width);
+    try std.testing.expectEqual(@as(u16, 40), transcript.entries.items[29].layout_width);
+
+    // Resizing only re-lays out the visible bottom entries.
+    var narrow_screen = try vaxis.Screen.init(a, .{ .cols = 20, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+    defer narrow_screen.deinit(a);
+    const narrow_win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 20, .height = 6, .screen = &narrow_screen };
+    try transcript.draw(narrow_win);
+    try std.testing.expect(!transcript.layout_complete);
+    try std.testing.expectEqual(@as(u16, 0), transcript.entries.items[0].layout_width);
+    try std.testing.expectEqual(@as(u16, 20), transcript.entries.items[29].layout_width);
+
+    // Scrolling to the top lays out remaining entries and clamps scroll.
+    transcript.scrollBy(1000, narrow_win.height);
+    try transcript.draw(narrow_win);
+    try std.testing.expect(transcript.layout_complete);
+    try std.testing.expectEqual(@as(u16, 20), transcript.entries.items[0].layout_width);
+    try std.testing.expectEqual(transcript.total_lines - narrow_win.height, transcript.scroll);
 }
