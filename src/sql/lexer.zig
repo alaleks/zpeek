@@ -219,6 +219,7 @@ pub const keywords = [_][]const u8{
     "auto_increment", "autoincrement", "engine",      "temp",         "unlogged", "only",      "similar",   "escape",
     "tablespace",     "sequence",      "type",        "enum",         "domain",   "extension", "owner",     "comment",
     "execute",        "call",          "immutable",   "stable",       "volatile", "security",  "definer",   "invoker",
+    "include",        "exclude",
 };
 
 pub const builtins = [_][]const u8{

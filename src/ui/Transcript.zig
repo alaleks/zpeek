@@ -7,6 +7,7 @@ const vaxis = @import("vaxis");
 const Segment = vaxis.Segment;
 const Style = vaxis.Style;
 const db = @import("../db/db.zig");
+const lexer = @import("../sql/lexer.zig");
 const render = @import("../render.zig");
 const theme = @import("theme.zig");
 
@@ -418,8 +419,9 @@ pub fn draw(t: *Transcript, win: vaxis.Window) Allocator.Error!void {
 }
 
 fn gapAfter(e: *const Entry, next: *const Entry) bool {
+    // Separate expanded schema sections (Columns, Indexes, Constraints/Engine).
+    if (e.content == .result and e.content.result.expanded) return true;
     // Keep a command visually attached to its output.
-    _ = e;
     return next.content == .input or next.content == .lines;
 }
 
@@ -432,8 +434,9 @@ fn ensureLayout(e: *Entry, width: u16) Allocator.Error!void {
     var lines: std.ArrayList(Line) = .empty;
     switch (e.content) {
         .input => |s| {
-            const segs = try theme.highlight(a, s, .{});
-            try wrapWithPrefix(a, &lines, segs, width, .{ .text = "> ", .style = theme.accent_bold }, "  ");
+            var w = try LineWrapper.init(a, &lines, width, .{ .text = "> ", .style = theme.accent_bold }, "  ");
+            try w.pushHighlighted(s, .sql);
+            try w.finish();
         },
         .message => |m| {
             const style: Style = switch (m.kind) {
@@ -447,8 +450,9 @@ fn ensureLayout(e: *Entry, width: u16) Allocator.Error!void {
             try wrapWithPrefix(a, &lines, segs, width, .{ .text = "  └ ", .style = theme.dim }, "    ");
         },
         .code => |s| {
-            const segs = try theme.highlight(a, s, .{});
-            try wrapWithPrefix(a, &lines, segs, width, .{ .text = "  ", .style = .{} }, "  ");
+            var w = try LineWrapper.init(a, &lines, width, .{ .text = "  ", .style = .{} }, "  ");
+            try w.pushHighlighted(s, .sql);
+            try w.finish();
         },
         .lines => |ls| {
             for (ls) |line| try lines.append(a, line);
@@ -458,6 +462,164 @@ fn ensureLayout(e: *Entry, width: u16) Allocator.Error!void {
     e.layout = lines.items;
     e.layout_width = width;
 }
+
+const CellHighlight = enum {
+    plain,
+    sql,
+    sql_type,
+    key_badge,
+    keyword_badge,
+};
+
+fn keyBadgeStyle(text: []const u8) Style {
+    if (std.mem.eql(u8, text, "PK") or std.mem.eql(u8, text, "PRI")) return .{ .fg = theme.warn_color, .bold = true };
+    if (std.mem.eql(u8, text, "UNI") or std.mem.eql(u8, text, "UQ")) return .{ .fg = .{ .index = 5 }, .bold = true };
+    if (std.mem.eql(u8, text, "MUL") or std.mem.eql(u8, text, "FK")) return .{ .fg = theme.fk_color, .bold = true };
+    if (std.mem.eql(u8, text, "sort")) return theme.sqlStyle(.keyword);
+    return theme.plain;
+}
+
+fn tokenStyle(tag: lexer.Tag, mode: CellHighlight) Style {
+    return switch (mode) {
+        .plain, .key_badge => theme.plain,
+        .keyword_badge => theme.sqlStyle(.keyword),
+        .sql => theme.sqlStyle(tag),
+        .sql_type => switch (tag) {
+            .builtin, .identifier, .keyword => theme.sqlStyle(.builtin),
+            .number => theme.sqlStyle(.number),
+            .string => theme.sqlStyle(.string),
+            .quoted_identifier => theme.sqlStyle(.quoted_identifier),
+            .punctuation => theme.dim,
+            .operator => theme.sqlStyle(.operator),
+            .comment => theme.sqlStyle(.comment),
+            .parameter => theme.sqlStyle(.parameter),
+            .whitespace => theme.plain,
+        },
+    };
+}
+
+fn cellHighlight(title: ?[]const u8, column: []const u8) CellHighlight {
+    if (title) |t| {
+        if (std.mem.eql(u8, t, "Columns")) {
+            if (std.mem.eql(u8, column, "type")) return .sql_type;
+            if (std.mem.eql(u8, column, "key")) return .key_badge;
+            if (std.mem.eql(u8, column, "default")) return .sql;
+            return .plain;
+        }
+        if (std.mem.eql(u8, t, "Indexes")) {
+            if (std.mem.eql(u8, column, "uniq")) return .keyword_badge;
+            if (std.mem.eql(u8, column, "type")) return .sql_type;
+            if (std.mem.eql(u8, column, "definition") or
+                std.mem.eql(u8, column, "columns") or
+                std.mem.eql(u8, column, "expr")) return .sql;
+            return .plain;
+        }
+        if (std.mem.eql(u8, t, "Constraints")) {
+            if (std.mem.eql(u8, column, "definition") or
+                std.mem.eql(u8, column, "references") or
+                std.mem.eql(u8, column, "on_update") or
+                std.mem.eql(u8, column, "on_delete")) return .sql;
+            return .plain;
+        }
+        if (std.mem.eql(u8, t, "Engine")) {
+            if (std.mem.eql(u8, column, "sorting_key") or
+                std.mem.eql(u8, column, "primary_key") or
+                std.mem.eql(u8, column, "partition_key")) return .sql;
+            return .plain;
+        }
+    }
+    if (std.mem.eql(u8, column, "type")) return .sql_type;
+    if (std.mem.eql(u8, column, "key")) return .key_badge;
+    if (std.mem.eql(u8, column, "definition")) return .sql;
+    return .plain;
+}
+
+const LineWrapper = struct {
+    a: Allocator,
+    out: *std.ArrayList(Line),
+    line: std.ArrayList(Segment) = .empty,
+    avail: usize,
+    first_style: Style,
+    cont: []const u8,
+    col: usize = 0,
+    has_content: bool = false,
+
+    fn init(a: Allocator, out: *std.ArrayList(Line), width: u16, first: Segment, cont: []const u8) Allocator.Error!LineWrapper {
+        const prefix_w = render.displayWidth(first.text);
+        var w: LineWrapper = .{
+            .a = a,
+            .out = out,
+            .avail = @max(@as(usize, width) -| prefix_w, 1),
+            .first_style = first.style,
+            .cont = cont,
+        };
+        try w.line.append(a, first);
+        return w;
+    }
+
+    fn newline(w: *LineWrapper) Allocator.Error!void {
+        try w.out.append(w.a, w.line.items);
+        w.line = .empty;
+        try w.line.append(w.a, .{ .text = w.cont, .style = w.first_style });
+        w.col = 0;
+        w.has_content = false;
+    }
+
+    fn push(w: *LineWrapper, seg: Segment) Allocator.Error!void {
+        var rest = seg.text;
+        while (rest.len > 0) {
+            if (rest[0] == '\n') {
+                try w.newline();
+                rest = rest[1..];
+                continue;
+            }
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            const piece = rest[0..nl];
+            var fit = render.fitWidth(piece, w.avail -| w.col);
+            if (fit.text.len > 0 and fit.text.len < piece.len and
+                !std.ascii.isWhitespace(piece[fit.text.len - 1]) and !std.ascii.isWhitespace(piece[fit.text.len]))
+            {
+                const space = std.mem.lastIndexOfAny(u8, fit.text, " \t");
+                if (space != null and std.mem.trim(u8, fit.text[0 .. space.? + 1], " \t").len > 0) {
+                    const text = fit.text[0 .. space.? + 1];
+                    fit = .{ .text = text, .width = render.displayWidth(text) };
+                } else if (w.has_content) {
+                    fit = .{ .text = "", .width = 0 };
+                }
+            }
+            if (fit.text.len == 0 and w.col > 0) {
+                try w.newline();
+                continue;
+            }
+            const take = if (fit.text.len == 0) firstGrapheme(piece) else fit.text;
+            try w.line.append(w.a, .{ .text = take, .style = seg.style });
+            w.col += if (fit.text.len == 0) render.displayWidth(take) else fit.width;
+            w.has_content = w.has_content or std.mem.trim(u8, take, " \t\r").len > 0;
+            rest = rest[take.len..];
+            if (rest.len > 0 and rest[0] != '\n' and w.col >= w.avail) {
+                try w.newline();
+            }
+        }
+    }
+
+    fn pushHighlighted(w: *LineWrapper, src: []const u8, mode: CellHighlight) Allocator.Error!void {
+        switch (mode) {
+            .plain => try w.push(.{ .text = src, .style = theme.plain }),
+            .key_badge => try w.push(.{ .text = src, .style = keyBadgeStyle(src) }),
+            .keyword_badge => try w.push(.{ .text = src, .style = if (src.len > 0) theme.sqlStyle(.keyword) else theme.plain }),
+            .sql, .sql_type => {
+                var it: lexer.Iterator = .init(src);
+                while (it.next()) |t| {
+                    try w.push(.{ .text = t.text(src), .style = tokenStyle(t.tag, mode) });
+                }
+            },
+        }
+    }
+
+    fn finish(w: *LineWrapper) Allocator.Error!void {
+        try w.out.append(w.a, w.line.items);
+    }
+};
 
 /// Wraps at word boundaries, splitting oversized words only at graphemes.
 /// The first line gets `first`, following lines get `cont` as prefix.
@@ -469,63 +631,9 @@ pub fn wrapWithPrefix(
     first: Segment,
     cont: []const u8,
 ) Allocator.Error!void {
-    const prefix_w = render.displayWidth(first.text);
-    const avail: usize = @max(@as(usize, width) -| prefix_w, 1);
-    var line: std.ArrayList(Segment) = .empty;
-    try line.append(a, first);
-    var col: usize = 0;
-    var has_content = false;
-
-    for (segs) |seg| {
-        var rest = seg.text;
-        while (rest.len > 0) {
-            if (rest[0] == '\n') {
-                try out.append(a, line.items);
-                line = .empty;
-                try line.append(a, .{ .text = cont, .style = first.style });
-                col = 0;
-                has_content = false;
-                rest = rest[1..];
-                continue;
-            }
-            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-            const piece = rest[0..nl];
-            var fit = render.fitWidth(piece, avail -| col);
-            if (fit.text.len > 0 and fit.text.len < piece.len and
-                !std.ascii.isWhitespace(piece[fit.text.len - 1]) and !std.ascii.isWhitespace(piece[fit.text.len]))
-            {
-                const space = std.mem.lastIndexOfAny(u8, fit.text, " \t");
-                if (space != null and std.mem.trim(u8, fit.text[0 .. space.? + 1], " \t").len > 0) {
-                    const text = fit.text[0 .. space.? + 1];
-                    fit = .{ .text = text, .width = render.displayWidth(text) };
-                } else if (has_content) {
-                    fit = .{ .text = "", .width = 0 };
-                }
-            }
-            if (fit.text.len == 0 and col > 0) {
-                // wrap
-                try out.append(a, line.items);
-                line = .empty;
-                try line.append(a, .{ .text = cont, .style = first.style });
-                col = 0;
-                has_content = false;
-                continue;
-            }
-            const take = if (fit.text.len == 0) firstGrapheme(piece) else fit.text;
-            try line.append(a, .{ .text = take, .style = seg.style });
-            col += if (fit.text.len == 0) render.displayWidth(take) else fit.width;
-            has_content = has_content or std.mem.trim(u8, take, " \t\r").len > 0;
-            rest = rest[take.len..];
-            if (rest.len > 0 and rest[0] != '\n' and col >= avail) {
-                try out.append(a, line.items);
-                line = .empty;
-                try line.append(a, .{ .text = cont, .style = first.style });
-                col = 0;
-                has_content = false;
-            }
-        }
-    }
-    try out.append(a, line.items);
+    var w = try LineWrapper.init(a, out, width, first, cont);
+    for (segs) |seg| try w.push(seg);
+    try w.finish();
 }
 
 fn firstGrapheme(s: []const u8) []const u8 {
@@ -747,7 +855,12 @@ fn layoutResult(
         return;
     }
 
-    const shown_rows = if (expanded) r.rows.len else @min(r.rows.len, inline_rows);
+    if (expanded) {
+        try layoutExpandedResult(a, out, r, total_rows, elapsed_ms, title, width);
+        return;
+    }
+
+    const shown_rows = @min(r.rows.len, inline_rows);
     const ncols = r.columns.len;
     const avail: usize = @as(usize, width) -| 3;
     // Each column needs at least three screen cells; always keep the first.
@@ -762,11 +875,7 @@ fn layoutResult(
         widths[i] = render.displayWidth(header[i]);
         for (r.rows[0..shown_rows], 0..) |row, ri| {
             const v = row[i];
-            const cell: ?render.Measured = if (v) |s| blk: {
-                if (!expanded) break :blk try cellText(a, s);
-                const text = try render.singleLine(a, s);
-                break :blk .{ .text = text, .width = render.displayWidth(text) };
-            } else null;
+            const cell: ?render.Measured = if (v) |s| try cellText(a, s) else null;
             cells[ri * column_limit + i] = cell;
             widths[i] = @max(widths[i], if (cell) |c| c.width else render.null_text.len);
         }
@@ -774,33 +883,241 @@ fn layoutResult(
         used += widths[i] + 3;
         visible += 1;
     }
-    var hidden: usize = 0;
-    if (expanded and visible < ncols) {
-        try layoutSchemaFields(a, out, r, width);
-    } else {
-        if (visible == 0) {
-            visible = 1;
-            widths[0] = @max(avail -| 4, 1);
-        }
-        hidden = ncols - visible;
+    if (visible == 0) {
+        visible = 1;
+        widths[0] = @max(avail -| 4, 1);
+    }
+    const hidden = ncols - visible;
 
-        try out.append(a, try ruleLine(a, widths[0..visible], "  ┌", "┬", "┐", hidden > 0));
-        {
-            var line: std.ArrayList(Segment) = .empty;
-            try line.append(a, .{ .text = "  │", .style = theme.border });
-            for (header[0..visible], widths[0..visible]) |h, w| try appendCell(a, &line, h, w, theme.header);
-            if (hidden > 0) try line.append(a, .{ .text = " …", .style = theme.dim });
-            try out.append(a, line.items);
+    try out.append(a, try ruleLine(a, widths[0..visible], "  ┌", "┬", "┐", hidden > 0));
+    {
+        var line: std.ArrayList(Segment) = .empty;
+        try line.append(a, .{ .text = "  │", .style = theme.border });
+        for (header[0..visible], widths[0..visible]) |h, w| try appendCell(a, &line, h, w, theme.header);
+        if (hidden > 0) try line.append(a, .{ .text = " …", .style = theme.dim });
+        try out.append(a, line.items);
+    }
+    try out.append(a, try ruleLine(a, widths[0..visible], "  ├", "┼", "┤", hidden > 0));
+    for (0..shown_rows) |ri| {
+        var line: std.ArrayList(Segment) = .empty;
+        try line.append(a, .{ .text = "  │", .style = theme.border });
+        for (0..visible) |i| {
+            const cell = cells[ri * column_limit + i];
+            if (cell) |c| {
+                if (c.width > widths[i]) {
+                    try appendCell(a, &line, c.text, widths[i], theme.plain);
+                } else {
+                    try appendMeasuredCell(a, &line, c, widths[i], theme.plain);
+                }
+            } else {
+                try appendCell(a, &line, render.null_text, widths[i], theme.null_value);
+            }
         }
-        try out.append(a, try ruleLine(a, widths[0..visible], "  ├", "┼", "┤", hidden > 0));
-        for (0..shown_rows) |ri| {
+        if (hidden > 0) try line.append(a, .{ .text = " …", .style = theme.dim });
+        try out.append(a, line.items);
+    }
+    try out.append(a, try ruleLine(a, widths[0..visible], "  └", "┴", "┘", hidden > 0));
+
+    try appendResultStatus(a, out, r, total_rows, shown_rows, hidden, elapsed_ms);
+}
+
+fn isIndexTable(title: ?[]const u8, columns: []const []const u8) bool {
+    if (title) |t| if (std.mem.eql(u8, t, "Indexes")) return true;
+    var has_index = false;
+    var has_def = false;
+    for (columns) |col| {
+        if (std.mem.eql(u8, col, "index")) has_index = true;
+        if (std.mem.eql(u8, col, "definition")) has_def = true;
+    }
+    return has_index and has_def;
+}
+
+/// Distributes `budget` cells across columns via water-filling: short columns
+/// keep their natural width while wide columns share the remaining space.
+fn fitWrappedWidths(widths: []usize, nat: []const usize, budget: usize) void {
+    @memset(widths, 0);
+    var remaining = budget;
+    while (remaining > 0) {
+        var active: usize = 0;
+        for (widths, nat) |w, n| {
+            if (w < n) active += 1;
+        }
+        if (active == 0) break;
+        const share = @max(@as(usize, 1), remaining / active);
+        for (widths, nat) |*w, n| {
+            if (remaining == 0) break;
+            if (w.* >= n) continue;
+            const give = @min(n - w.*, @min(share, remaining));
+            w.* += give;
+            remaining -= give;
+        }
+    }
+}
+
+const WrappedCellLine = struct {
+    segs: []const Segment,
+    width: usize,
+};
+
+const CellWrapper = struct {
+    a: Allocator,
+    out: *std.ArrayList(WrappedCellLine),
+    line: std.ArrayList(Segment) = .empty,
+    avail: usize,
+    col: usize = 0,
+    has_content: bool = false,
+
+    fn newline(w: *CellWrapper) Allocator.Error!void {
+        try w.out.append(w.a, .{ .segs = w.line.items, .width = w.col });
+        w.line = .empty;
+        w.col = 0;
+        w.has_content = false;
+    }
+
+    fn push(w: *CellWrapper, seg: Segment) Allocator.Error!void {
+        var rest = seg.text;
+        while (rest.len > 0) {
+            if (w.col == 0 and w.out.items.len > 0) {
+                rest = std.mem.trimStart(u8, rest, " \t");
+                if (rest.len == 0) break;
+            }
+            var fit = render.fitWidth(rest, w.avail -| w.col);
+            if (fit.text.len > 0 and fit.text.len < rest.len and
+                !std.ascii.isWhitespace(rest[fit.text.len - 1]) and !std.ascii.isWhitespace(rest[fit.text.len]))
+            {
+                const space = std.mem.lastIndexOfAny(u8, fit.text, " \t");
+                if (space != null and std.mem.trim(u8, fit.text[0 .. space.? + 1], " \t").len > 0) {
+                    const text = fit.text[0 .. space.? + 1];
+                    fit = .{ .text = text, .width = render.displayWidth(text) };
+                } else if (w.has_content) {
+                    fit = .{ .text = "", .width = 0 };
+                }
+            }
+            if (fit.text.len == 0 and w.col > 0) {
+                try w.newline();
+                continue;
+            }
+            const take = if (fit.text.len == 0) firstGrapheme(rest) else fit.text;
+            try w.line.append(w.a, .{ .text = take, .style = seg.style });
+            w.col += if (fit.text.len == 0) render.displayWidth(take) else fit.width;
+            w.has_content = w.has_content or std.mem.trim(u8, take, " \t\r").len > 0;
+            rest = rest[take.len..];
+            if (rest.len > 0 and w.col >= w.avail) {
+                try w.newline();
+            }
+        }
+    }
+
+    fn pushHighlighted(w: *CellWrapper, src: []const u8, mode: CellHighlight) Allocator.Error!void {
+        switch (mode) {
+            .plain => try w.push(.{ .text = src, .style = theme.plain }),
+            .key_badge => try w.push(.{ .text = src, .style = keyBadgeStyle(src) }),
+            .keyword_badge => try w.push(.{ .text = src, .style = if (src.len > 0) theme.sqlStyle(.keyword) else theme.plain }),
+            .sql, .sql_type => {
+                var it: lexer.Iterator = .init(src);
+                while (it.next()) |t| {
+                    try w.push(.{ .text = t.text(src), .style = tokenStyle(t.tag, mode) });
+                }
+            },
+        }
+    }
+
+    fn finish(w: *CellWrapper) Allocator.Error!void {
+        if (w.line.items.len > 0 or w.out.items.len == 0) {
+            try w.out.append(w.a, .{ .segs = w.line.items, .width = w.col });
+        }
+    }
+};
+
+fn wrapTableCell(
+    a: Allocator,
+    cell: ?render.Measured,
+    col_width: usize,
+    mode: CellHighlight,
+) Allocator.Error![]const WrappedCellLine {
+    var out: std.ArrayList(WrappedCellLine) = .empty;
+    var w: CellWrapper = .{ .a = a, .out = &out, .avail = @max(col_width, 1) };
+    if (cell) |c| {
+        try w.pushHighlighted(c.text, mode);
+    } else {
+        try w.push(.{ .text = render.null_text, .style = theme.null_value });
+    }
+    try w.finish();
+    return out.items;
+}
+
+fn layoutExpandedResult(
+    a: Allocator,
+    out: *std.ArrayList(Line),
+    r: db.Result,
+    total_rows: usize,
+    elapsed_ms: i64,
+    title: ?[]const u8,
+    width: u16,
+) Allocator.Error!void {
+    const ncols = r.columns.len;
+    const nrows = r.rows.len;
+    const header = try a.alloc([]const u8, ncols);
+    const nat = try a.alloc(usize, ncols);
+    const cells = try a.alloc(?render.Measured, ncols * nrows);
+    var total_nat: usize = 0;
+
+    for (r.columns, 0..) |name, i| {
+        header[i] = try render.singleLine(a, name);
+        nat[i] = render.displayWidth(header[i]);
+        for (r.rows, 0..) |row, ri| {
+            const cell: ?render.Measured = if (row[i]) |s| blk: {
+                const text = try render.singleLine(a, s);
+                break :blk .{ .text = text, .width = render.displayWidth(text) };
+            } else null;
+            cells[ri * ncols + i] = cell;
+            nat[i] = @max(nat[i], if (cell) |c| c.width else render.null_text.len);
+        }
+        total_nat += nat[i];
+    }
+
+    // Table chrome: "  │" (3) + for each col: " " + w + " │" (3).
+    const chrome = 3 + 3 * ncols;
+    const is_indexes = isIndexTable(title, r.columns);
+    const can_table = @as(usize, width) >= chrome + ncols and
+        (total_nat <= @as(usize, width) - chrome or is_indexes or (@as(usize, width) - chrome) >= ncols * 4);
+
+    if (!can_table) {
+        try layoutSchemaFields(a, out, r, title, width);
+        try appendResultStatus(a, out, r, total_rows, nrows, 0, elapsed_ms);
+        return;
+    }
+
+    const budget = @as(usize, width) - chrome;
+    const widths = try a.alloc(usize, ncols);
+    const needs_wrap = total_nat > budget;
+    if (needs_wrap) {
+        fitWrappedWidths(widths, nat, budget);
+    } else {
+        @memcpy(widths, nat);
+    }
+
+    const modes = try a.alloc(CellHighlight, ncols);
+    for (r.columns, modes) |col, *m| m.* = cellHighlight(title, col);
+
+    try out.append(a, try ruleLine(a, widths, "  ┌", "┬", "┐", false));
+    {
+        var line: std.ArrayList(Segment) = .empty;
+        try line.append(a, .{ .text = "  │", .style = theme.border });
+        for (header, widths) |h, w| try appendCell(a, &line, h, w, theme.header);
+        try out.append(a, line.items);
+    }
+    try out.append(a, try ruleLine(a, widths, "  ├", "┼", "┤", false));
+
+    if (!needs_wrap) {
+        for (0..nrows) |ri| {
             var line: std.ArrayList(Segment) = .empty;
             try line.append(a, .{ .text = "  │", .style = theme.border });
-            for (0..visible) |i| {
-                const cell = cells[ri * column_limit + i];
+            for (0..ncols) |i| {
+                const cell = cells[ri * ncols + i];
                 if (cell) |c| {
-                    if (c.width > widths[i]) {
-                        try appendCell(a, &line, c.text, widths[i], theme.plain);
+                    if (modes[i] != .plain) {
+                        try appendHighlightedCell(a, &line, c, widths[i], modes[i]);
                     } else {
                         try appendMeasuredCell(a, &line, c, widths[i], theme.plain);
                     }
@@ -808,12 +1125,48 @@ fn layoutResult(
                     try appendCell(a, &line, render.null_text, widths[i], theme.null_value);
                 }
             }
-            if (hidden > 0) try line.append(a, .{ .text = " …", .style = theme.dim });
             try out.append(a, line.items);
         }
-        try out.append(a, try ruleLine(a, widths[0..visible], "  └", "┴", "┘", hidden > 0));
+    } else {
+        const col_lines = try a.alloc([]const WrappedCellLine, ncols);
+        for (0..nrows) |ri| {
+            var row_height: usize = 1;
+            for (0..ncols) |i| {
+                col_lines[i] = try wrapTableCell(a, cells[ri * ncols + i], widths[i], modes[i]);
+                row_height = @max(row_height, col_lines[i].len);
+            }
+            for (0..row_height) |sub| {
+                var line: std.ArrayList(Segment) = .empty;
+                try line.append(a, .{ .text = "  │", .style = theme.border });
+                for (0..ncols) |i| {
+                    try line.append(a, .{ .text = " " });
+                    if (sub < col_lines[i].len) {
+                        const wl = col_lines[i][sub];
+                        try line.appendSlice(a, wl.segs);
+                        try appendSpaces(a, &line, widths[i] -| wl.width);
+                    } else {
+                        try appendSpaces(a, &line, widths[i]);
+                    }
+                    try line.append(a, .{ .text = " │", .style = theme.border });
+                }
+                try out.append(a, line.items);
+            }
+        }
     }
 
+    try out.append(a, try ruleLine(a, widths, "  └", "┴", "┘", false));
+    try appendResultStatus(a, out, r, total_rows, nrows, 0, elapsed_ms);
+}
+
+fn appendResultStatus(
+    a: Allocator,
+    out: *std.ArrayList(Line),
+    r: db.Result,
+    total_rows: usize,
+    shown_rows: usize,
+    hidden: usize,
+    elapsed_ms: i64,
+) Allocator.Error!void {
     var status: std.ArrayList(u8) = .empty;
     try status.print(a, "{s} · {d} ms", .{ r.status, elapsed_ms });
     if (r.affected_rows) |n| try status.print(a, " · {d} row{s} affected", .{ n, if (n == 1) "" else "s" });
@@ -831,18 +1184,22 @@ fn layoutResult(
     }));
 }
 
-fn layoutSchemaFields(a: Allocator, out: *std.ArrayList(Line), r: db.Result, width: u16) Allocator.Error!void {
+fn layoutSchemaFields(a: Allocator, out: *std.ArrayList(Line), r: db.Result, title: ?[]const u8, width: u16) Allocator.Error!void {
     const names = try a.alloc([]const u8, r.columns.len);
     for (names, r.columns) |*name, column| name.* = try render.singleLine(a, column);
     for (r.rows, 0..) |row, i| {
         if (i != 0) try out.append(a, &.{});
-        for (names, row) |name, cell| {
-            const value = if (cell) |text| try render.singleLine(a, text) else render.null_text;
-            try wrapWithPrefix(a, out, &.{
-                .{ .text = name, .style = theme.header },
-                .{ .text = ": ", .style = theme.dim },
-                .{ .text = value, .style = if (cell == null) theme.null_value else theme.plain },
-            }, width, .{ .text = "  " }, "  ");
+        for (names, r.columns, row) |name, raw_col, cell| {
+            var w = try LineWrapper.init(a, out, width, .{ .text = "  " }, "  ");
+            try w.push(.{ .text = name, .style = theme.header });
+            try w.push(.{ .text = ": ", .style = theme.dim });
+            if (cell) |text| {
+                const value = try render.singleLine(a, text);
+                try w.pushHighlighted(value, cellHighlight(title, raw_col));
+            } else {
+                try w.push(.{ .text = render.null_text, .style = theme.null_value });
+            }
+            try w.finish();
         }
     }
 }
@@ -851,12 +1208,46 @@ fn cellText(a: Allocator, s: []const u8) Allocator.Error!render.Measured {
     return render.previewMeasured(a, s, max_col_width);
 }
 
+const static_spaces: [256]u8 = @splat(' ');
+
+fn appendSpaces(a: Allocator, line: *std.ArrayList(Segment), n: usize) Allocator.Error!void {
+    var rem = n;
+    while (rem > 0) {
+        const chunk = @min(rem, static_spaces.len);
+        try line.append(a, .{ .text = static_spaces[0..chunk] });
+        rem -= chunk;
+    }
+}
+
+fn appendHighlightedCell(a: Allocator, line: *std.ArrayList(Segment), cell: render.Measured, width: usize, mode: CellHighlight) Allocator.Error!void {
+    const fit_text, const fit_width = if (cell.width <= width)
+        .{ cell.text, cell.width }
+    else blk: {
+        const fit = render.fitWidth(cell.text, width);
+        break :blk .{ fit.text, fit.width };
+    };
+    try line.append(a, .{ .text = " " });
+    switch (mode) {
+        .plain => try line.append(a, .{ .text = fit_text, .style = theme.plain }),
+        .key_badge => try line.append(a, .{ .text = fit_text, .style = keyBadgeStyle(fit_text) }),
+        .keyword_badge => try line.append(a, .{ .text = fit_text, .style = if (fit_text.len > 0) theme.sqlStyle(.keyword) else theme.plain }),
+        .sql, .sql_type => {
+            var it: lexer.Iterator = .init(fit_text);
+            while (it.next()) |t| {
+                try line.append(a, .{ .text = t.text(fit_text), .style = tokenStyle(t.tag, mode) });
+            }
+        },
+    }
+    try appendSpaces(a, line, width - fit_width);
+    try line.append(a, .{ .text = " │", .style = theme.border });
+}
+
 fn appendMeasuredCell(a: Allocator, line: *std.ArrayList(Segment), cell: render.Measured, width: usize, style: Style) Allocator.Error!void {
     std.debug.assert(cell.width <= width);
     const pad = width - cell.width;
     try line.append(a, .{ .text = " " });
     try line.append(a, .{ .text = cell.text, .style = style });
-    if (pad > 0) try line.append(a, .{ .text = try spaces(a, pad) });
+    try appendSpaces(a, line, pad);
     try line.append(a, .{ .text = " │", .style = theme.border });
 }
 
@@ -878,6 +1269,7 @@ fn ruleLine(a: Allocator, widths: []const usize, l: []const u8, m: []const u8, r
 }
 
 pub fn spaces(a: Allocator, n: usize) Allocator.Error![]const u8 {
+    if (n <= static_spaces.len) return static_spaces[0..n];
     const s = try a.alloc(u8, n);
     @memset(s, ' ');
     return s;
@@ -912,4 +1304,138 @@ test "draw lays out only visible bottom entries until scrolled up" {
     try std.testing.expect(transcript.layout_complete);
     try std.testing.expectEqual(@as(u16, 20), transcript.entries.items[0].layout_width);
     try std.testing.expectEqual(transcript.total_lines - narrow_win.height, transcript.scroll);
+}
+
+test "schema table mode highlights columns, wrapped index tables, constraints, and block gaps" {
+    const a = std.testing.allocator;
+    var transcript: Transcript = .init(a);
+    defer transcript.deinit();
+
+    // Columns: type, key, and default highlighted.
+    try transcript.add(.{ .result = .{
+        .result = .{
+            .arena = .init(a),
+            .columns = &.{ "column", "type", "nullable", "default", "key" },
+            .rows = &.{
+                &.{ "id", "bigint", "NO", null, "PK" },
+                &.{ "email", "character varying(255)", "NO", "'none'", null },
+                &.{ "status", "enum('open','closed')", "YES", "0", null },
+            },
+        },
+        .elapsed_ms = 0,
+        .title = "Columns",
+        .expanded = true,
+    } });
+
+    // Indexes: always rendered as a box-drawing table with full non-truncated wrapped definitions and SQL highlighting.
+    const long_def = "CREATE INDEX orders_active_idx ON public.orders USING btree (customer_id, created_at DESC) INCLUDE (total) WHERE (archived_at IS NULL)";
+    try transcript.add(.{ .result = .{
+        .result = .{
+            .arena = .init(a),
+            .columns = &.{ "index", "definition" },
+            .rows = &.{
+                &.{ "users_pkey", "CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)" },
+                &.{ "orders_active_idx", long_def },
+            },
+        },
+        .elapsed_ms = 0,
+        .title = "Indexes",
+        .expanded = true,
+    } });
+
+    // Constraints: SQL highlighted in definition.
+    try transcript.add(.{ .result = .{
+        .result = .{
+            .arena = .init(a),
+            .columns = &.{ "constraint", "definition" },
+            .rows = &.{
+                &.{ "orders_user_fkey", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" },
+                &.{ "orders_amount_chk", "CHECK (amount > 0)" },
+            },
+        },
+        .elapsed_ms = 0,
+        .title = "Constraints",
+        .expanded = true,
+    } });
+
+    // Verify gaps between expanded schema blocks (after Columns and after Indexes).
+    try std.testing.expect(gapAfter(transcript.entries.items[0], transcript.entries.items[1]));
+    try std.testing.expect(gapAfter(transcript.entries.items[1], transcript.entries.items[2]));
+
+    for ([_]u16{ 120, 48 }) |width| {
+        // Verify Columns type + key highlighting
+        const cols_entry = transcript.entries.items[0];
+        try ensureLayout(cols_entry, width);
+        var saw_type_word = false;
+        var saw_type_num = false;
+        var saw_type_str = false;
+        var saw_pk = false;
+        for (cols_entry.layout) |line| {
+            var line_w: usize = 0;
+            for (line) |seg| {
+                line_w += render.displayWidth(seg.text);
+                if (std.mem.eql(u8, seg.text, "bigint") and std.meta.eql(seg.style, theme.sqlStyle(.builtin))) saw_type_word = true;
+                if (std.mem.eql(u8, seg.text, "255") and std.meta.eql(seg.style, theme.sqlStyle(.number))) saw_type_num = true;
+                if (std.mem.eql(u8, seg.text, "'open'") and std.meta.eql(seg.style, theme.sqlStyle(.string))) saw_type_str = true;
+                if (std.mem.eql(u8, seg.text, "PK") and std.meta.eql(seg.style, Style{ .fg = theme.warn_color, .bold = true })) saw_pk = true;
+            }
+            try std.testing.expect(line_w <= width);
+        }
+        try std.testing.expect(saw_type_word);
+        try std.testing.expect(saw_type_num);
+        try std.testing.expect(saw_type_str);
+        try std.testing.expect(saw_pk);
+
+        // Verify Indexes is ALWAYS a box-drawing table, highlighted, and never truncated
+        const idx_entry = transcript.entries.items[1];
+        try ensureLayout(idx_entry, width);
+        var saw_table_top = false;
+        var saw_table_bottom = false;
+        var saw_unique = false;
+        var saw_include = false;
+        var saw_where = false;
+        var saw_null_end = false;
+        var saw_ellipsis = false;
+        for (idx_entry.layout) |line| {
+            var line_w: usize = 0;
+            for (line) |seg| {
+                line_w += render.displayWidth(seg.text);
+                if (std.mem.startsWith(u8, seg.text, "  ┌")) saw_table_top = true;
+                if (std.mem.startsWith(u8, seg.text, "  └─")) saw_table_bottom = true;
+                if (std.mem.eql(u8, seg.text, "UNIQUE") and std.meta.eql(seg.style, theme.sqlStyle(.keyword))) saw_unique = true;
+                if (std.mem.eql(u8, seg.text, "INCLUDE") and std.meta.eql(seg.style, theme.sqlStyle(.keyword))) saw_include = true;
+                if (std.mem.eql(u8, seg.text, "WHERE") and std.meta.eql(seg.style, theme.sqlStyle(.keyword))) saw_where = true;
+                if (std.mem.indexOf(u8, seg.text, "NULL") != null) saw_null_end = true;
+                if (std.mem.indexOf(u8, seg.text, "…") != null) saw_ellipsis = true;
+            }
+            try std.testing.expect(line_w <= width);
+        }
+        try std.testing.expect(saw_table_top);
+        try std.testing.expect(saw_table_bottom);
+        try std.testing.expect(saw_unique);
+        try std.testing.expect(saw_include);
+        try std.testing.expect(saw_where);
+        try std.testing.expect(saw_null_end);
+        try std.testing.expect(!saw_ellipsis);
+
+        // Verify Constraints SQL highlighting
+        const con_entry = transcript.entries.items[2];
+        try ensureLayout(con_entry, width);
+        var saw_fk = false;
+        var saw_cascade = false;
+        var saw_zero = false;
+        for (con_entry.layout) |line| {
+            var line_w: usize = 0;
+            for (line) |seg| {
+                line_w += render.displayWidth(seg.text);
+                if (std.mem.eql(u8, seg.text, "FOREIGN") and std.meta.eql(seg.style, theme.sqlStyle(.keyword))) saw_fk = true;
+                if (std.mem.eql(u8, seg.text, "CASCADE") and std.meta.eql(seg.style, theme.sqlStyle(.keyword))) saw_cascade = true;
+                if (std.mem.eql(u8, seg.text, "0") and std.meta.eql(seg.style, theme.sqlStyle(.number))) saw_zero = true;
+            }
+            try std.testing.expect(line_w <= width);
+        }
+        try std.testing.expect(saw_fk);
+        try std.testing.expect(saw_cascade);
+        try std.testing.expect(saw_zero);
+    }
 }
