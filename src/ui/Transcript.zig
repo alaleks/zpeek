@@ -58,6 +58,14 @@ const max_col_width = 40;
 pub const max_entries = 200;
 pub const max_retained_bytes = 64 * 1024 * 1024;
 
+fn checkedCellCount(columns: usize, rows: usize) Allocator.Error!usize {
+    return std.math.mul(usize, columns, rows) catch error.OutOfMemory;
+}
+
+fn checkedSizeAdd(left: usize, right: usize) Allocator.Error!usize {
+    return std.math.add(usize, left, right) catch error.OutOfMemory;
+}
+
 gpa: Allocator,
 entries: std.ArrayList(*Entry) = .empty,
 /// Lines scrolled up from the bottom.
@@ -167,9 +175,9 @@ fn compactEntry(t: *Transcript, e: *Entry) Allocator.Error!void {
                 const preview = try render.preview(a, v, max_col_width);
                 break :blk if (preview.ptr == v.ptr) try a.dupe(u8, preview) else preview;
             } else null;
-            bytes += if (cell.*) |v| v.len else 0;
+            bytes = try checkedSizeAdd(bytes, if (cell.*) |v| v.len else 0);
         }
-        bytes += cells.len * @sizeOf(?[]const u8);
+        bytes = try checkedSizeAdd(bytes, try checkedCellCount(cells.len, @sizeOf(?[]const u8)));
         dst.* = cells;
     }
     const total = old.rows.len;
@@ -867,7 +875,7 @@ fn layoutResult(
     const column_limit = @min(ncols, @max(1, (avail -| 1) / 3));
     const widths = try a.alloc(usize, column_limit);
     const header = try a.alloc([]const u8, column_limit);
-    const cells = try a.alloc(?render.Measured, column_limit * shown_rows);
+    const cells = try a.alloc(?render.Measured, try checkedCellCount(column_limit, shown_rows));
     var used: usize = 1;
     var visible: usize = 0;
     for (r.columns[0..column_limit], 0..) |name, i| {
@@ -1057,9 +1065,16 @@ fn layoutExpandedResult(
 ) Allocator.Error!void {
     const ncols = r.columns.len;
     const nrows = r.rows.len;
+    const chrome = try checkedSizeAdd(3, try checkedCellCount(3, ncols));
+    const is_indexes = isIndexTable(title, r.columns);
+    if (!is_indexes and (@as(usize, width) < chrome or @as(usize, width) - chrome < ncols)) {
+        try layoutSchemaFields(a, out, r, title, width);
+        try appendResultStatus(a, out, r, total_rows, nrows, 0, elapsed_ms);
+        return;
+    }
     const header = try a.alloc([]const u8, ncols);
     const nat = try a.alloc(usize, ncols);
-    const cells = try a.alloc(?render.Measured, ncols * nrows);
+    const cells = try a.alloc(?render.Measured, try checkedCellCount(ncols, nrows));
     var total_nat: usize = 0;
 
     for (r.columns, 0..) |name, i| {
@@ -1073,14 +1088,14 @@ fn layoutExpandedResult(
             cells[ri * ncols + i] = cell;
             nat[i] = @max(nat[i], if (cell) |c| c.width else render.null_text.len);
         }
-        total_nat += nat[i];
+        total_nat = try checkedSizeAdd(total_nat, nat[i]);
     }
 
     // Table chrome: "  │" (3) + for each col: " " + w + " │" (3).
-    const chrome = 3 + 3 * ncols;
-    const is_indexes = isIndexTable(title, r.columns);
-    const can_table = @as(usize, width) >= chrome + ncols and
-        (total_nat <= @as(usize, width) - chrome or is_indexes or (@as(usize, width) - chrome) >= ncols * 4);
+    const min_table_width = try checkedSizeAdd(chrome, ncols);
+    const can_table = @as(usize, width) >= min_table_width and
+        (total_nat <= @as(usize, width) - chrome or is_indexes or
+            (@as(usize, width) - chrome) >= try checkedCellCount(ncols, 4));
 
     if (!can_table) {
         try layoutSchemaFields(a, out, r, title, width);
@@ -1273,6 +1288,11 @@ pub fn spaces(a: Allocator, n: usize) Allocator.Error![]const u8 {
     const s = try a.alloc(u8, n);
     @memset(s, ' ');
     return s;
+}
+
+test "expanded layout rejects overflowing cell counts" {
+    try std.testing.expectEqual(@as(usize, 6), try checkedCellCount(2, 3));
+    try std.testing.expectError(error.OutOfMemory, checkedCellCount(std.math.maxInt(usize), 2));
 }
 
 test "draw lays out only visible bottom entries until scrolled up" {
