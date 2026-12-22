@@ -61,6 +61,7 @@ const Sqlite = struct {
     fn runStatement(self: *Sqlite, s: *c.sqlite3_stmt, b: *db.ResultBuilder, opts: db.QueryOptions) db.QueryError!void {
         b.resetResult();
         const a = b.allocator();
+        var types: std.ArrayList(db.SqliteType) = .empty;
         const ncols: usize = @intCast(c.sqlite3_column_count(s));
         const word = firstWord(std.mem.span(c.sqlite3_sql(s)));
         const dml = isDml(word) or (std.ascii.eqlIgnoreCase(word, "with") and c.sqlite3_stmt_readonly(s) == 0);
@@ -86,18 +87,29 @@ const Sqlite = struct {
                 break;
             }
             var value_bytes: usize = 0;
+            const types_start = types.items.len;
             for (0..ncols) |i| {
                 const index: c_int = @intCast(i);
+                const storage = c.sqlite3_column_type(s, index);
+                if (opts.retain_cell_types) try types.append(a, switch (storage) {
+                    c.SQLITE_INTEGER => .integer,
+                    c.SQLITE_FLOAT => .real,
+                    c.SQLITE_TEXT => .text,
+                    c.SQLITE_BLOB => .blob,
+                    else => .null_value,
+                });
                 const size: usize = @intCast(c.sqlite3_column_bytes(s, index));
-                value_bytes +|= if (c.sqlite3_column_type(s, index) == c.SQLITE_BLOB) hexBlobLen(size) else size;
+                value_bytes +|= if (storage == c.SQLITE_BLOB) hexBlobLen(size) else size;
             }
             var row = (try b.allocRow(ncols, value_bytes, opts)) orelse {
+                types.shrinkRetainingCapacity(types_start);
                 if (dml) continue;
                 break;
             };
             for (0..ncols) |i| putColumn(&row, s, i);
             try b.commitRow(row);
         }
+        b.result.sqlite_types = types.items;
 
         if (ncols > 0) {
             b.result.affected_rows = if (dml) @intCast(c.sqlite3_changes64(self.handle)) else null;

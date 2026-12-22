@@ -41,8 +41,7 @@ pub const Browse = struct {
     total: ?u64 = null,
     /// SQL dialect, used to quote completed column names.
     kind: Kind = .postgres,
-    /// The connection refuses writes: row delete is not offered.
-    read_only: bool = false,
+    access: @import("../conninfo.zig").Access = .full,
 };
 
 const BrowseRollback = struct {
@@ -70,6 +69,7 @@ pub const Action = union(enum) {
     notice: []const u8,
     /// Confirmed row deletion: run this statement, then reload the page.
     delete_row: []const u8,
+    update_cell: []const u8,
 };
 
 gpa: Allocator,
@@ -119,6 +119,8 @@ local_sort: ?struct { col: usize, desc: bool } = null,
 
 filter_editor: Editor,
 editing_filter: bool = false,
+editing_cell: bool = false,
+cell_null: bool = false,
 /// Column and SQL-operator completion while editing the filter.
 completion: std.ArrayList(complete.Candidate) = .empty,
 completion_sel: usize = 0,
@@ -522,6 +524,7 @@ fn currentValue(tv: *const TableView) ?[]const u8 {
 /// Scrolls the active TableView surface (chooser, detail, FK preview, or grid)
 /// without moving selection unexpectedly when scrolling the grid viewport.
 pub fn scrollWheel(tv: *TableView, vertical: isize, horizontal: isize) bool {
+    if (tv.editing_cell) return false;
     if (tv.chooser) |*ch| {
         const n = tv.result.columns.len;
         if (n == 0 or vertical == 0) return false;
@@ -590,7 +593,7 @@ pub fn scrollWheel(tv: *TableView, vertical: isize, horizontal: isize) bool {
 
 pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     tv.notice = null;
-    if (tv.editing_filter) return tv.handleFilterKey(key);
+    if (tv.editing_filter or tv.editing_cell) return tv.handleFilterKey(key);
     if (tv.chooser != null) return tv.handleChooserKey(key);
     if (tv.confirm_delete) |sql| {
         // Only an explicit "y" deletes; any other key cancels.
@@ -610,6 +613,8 @@ pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
             tv.detail_scroll -|= 1;
         } else if (key.matches('y', .{})) {
             return .{ .copy = tv.currentValue() orelse "" };
+        } else if (key.matchesAny(&.{ 'e', vaxis.Key.f2 }, .{})) {
+            return tv.requestEdit();
         }
         return .none;
     }
@@ -668,6 +673,8 @@ pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
             tv.detail = true;
             tv.detail_scroll = 0;
         }
+    } else if (key.matches(vaxis.Key.f2, .{})) {
+        return tv.requestEdit();
     } else if (key.matches('/', .{}) or (tv.browse == null and key.matches('f', .{}))) {
         tv.editing_filter = true;
         const current = if (tv.browse) |b| b.filter else tv.local_filter.items;
@@ -709,6 +716,31 @@ pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
 
 fn handleFilterKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     const e = &tv.filter_editor;
+    if (tv.editing_cell) {
+        if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
+            tv.editing_cell = false;
+            return .none;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) return tv.saveCell();
+        if (key.matches('n', .{ .ctrl = true })) {
+            tv.cell_null = !tv.cell_null;
+            if (tv.cell_null) e.clear();
+            return .none;
+        }
+        if (key.matches('j', .{ .ctrl = true }) or key.matches(vaxis.Key.tab, .{})) {
+            try e.insert(if (key.codepoint == vaxis.Key.tab) "\t" else "\n");
+            tv.cell_null = false;
+            return .none;
+        }
+        if (key.matches(vaxis.Key.up, .{})) {
+            e.up();
+            return .none;
+        }
+        if (key.matches(vaxis.Key.down, .{})) {
+            e.down();
+            return .none;
+        }
+    }
     if (tv.completion.items.len > 0) {
         const n = tv.completion.items.len;
         if (key.matches(vaxis.Key.down, .{}) or key.matches('n', .{ .ctrl = true })) {
@@ -788,9 +820,22 @@ fn handleFilterKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     } else if (key.matches(vaxis.Key.right, .{}) or key.matches('f', .{ .ctrl = true })) {
         e.right();
     } else if (key.text) |t| {
-        if (!key.mods.ctrl and !key.mods.super and !(key.mods.alt and t.len == 1)) try e.insert(t);
+        if (!key.mods.ctrl and !key.mods.super and !(key.mods.alt and t.len == 1)) {
+            try e.insert(t);
+            if (tv.editing_cell) tv.cell_null = false;
+        }
     }
     return .none;
+}
+
+pub fn insertEditorPaste(tv: *TableView, text: []const u8) Allocator.Error!void {
+    if (tv.editing_cell) {
+        try tv.filter_editor.insert(text);
+        tv.cell_null = false;
+    } else {
+        try tv.filter_editor.insertPaste(text);
+        tv.completion.clearRetainingCapacity();
+    }
 }
 
 fn handleChooserKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
@@ -1122,7 +1167,7 @@ fn requestDelete(tv: *TableView) Allocator.Error!Action {
     // ClickHouse has no cheap point deletes (mutations rewrite data parts), so
     // deleting single rows from the viewer is not offered.
     if (b.kind == .clickhouse) return .{ .notice = "row delete is not available for ClickHouse" };
-    if (b.read_only) return .{ .notice = "read-only connection — row delete is disabled" };
+    if (b.access == .read_only) return .{ .notice = "read-only connection — row delete is disabled" };
     if (tv.view.items.len == 0) return .{ .notice = "no row to delete" };
     if (tv.primary_key.items.len == 0) return .{ .notice = "table has no primary key — delete with an SQL statement" };
     const row = tv.result.rows[tv.view.items[tv.row]];
@@ -1137,6 +1182,75 @@ fn requestDelete(tv: *TableView) Allocator.Error!Action {
     const sql = try schema.deleteRowSql(a, b.kind, b.table, tv.primary_key.items, values);
     tv.confirm_delete = try tv.gpa.dupe(u8, sql);
     return .none;
+}
+
+fn sqliteType(tv: *const TableView, ci: usize) ?db.SqliteType {
+    const index = tv.view.items[tv.row] * tv.result.columns.len + ci;
+    if (index >= tv.result.sqlite_types.len) return null;
+    return tv.result.sqlite_types[index];
+}
+
+fn editBlocked(tv: *const TableView) ?[]const u8 {
+    const b = tv.browse orelse return "cell editing works in /browse";
+    if (b.access != .full) return "cell editing requires full access";
+    if (b.kind == .clickhouse) return "cell editing is not available for ClickHouse";
+    if (tv.fk_detail) return "open the referenced table in /browse to edit it";
+    if (tv.view.items.len == 0) return "no row to edit";
+    if (tv.primary_key.items.len == 0) return "table has no primary key — edit with SQL";
+    const row = tv.result.rows[tv.view.items[tv.row]];
+    for (tv.primary_key.items) |pk| {
+        const ci = for (tv.result.columns, 0..) |name, i| {
+            if (std.mem.eql(u8, name, pk)) break i;
+        } else return "primary key column is missing from the result";
+        const key = row[ci] orelse return "primary key contains NULL — edit with SQL";
+        if (b.kind == .mysql and !std.unicode.utf8ValidateSlice(key)) return "binary primary key — edit with SQL";
+        if (b.kind == .sqlite) {
+            const storage = tv.sqliteType(ci) orelse return "primary key type is unknown — reload the page";
+            if (storage != .integer and storage != .text) return "primary key is not losslessly represented — edit with SQL";
+        }
+    }
+    if (b.kind == .sqlite and tv.sqliteType(tv.curCol()) == .blob) return "binary cell — edit with SQL";
+    if (tv.currentValue()) |value| {
+        if (!std.unicode.utf8ValidateSlice(value)) return "binary cell — edit with SQL";
+    }
+    return null;
+}
+
+fn requestEdit(tv: *TableView) Allocator.Error!Action {
+    if (tv.editBlocked()) |reason| return .{ .notice = reason };
+    const value = tv.currentValue();
+    try tv.filter_editor.setText(value orelse "");
+    tv.completion.clearRetainingCapacity();
+    tv.cell_null = value == null;
+    tv.editing_cell = true;
+    return .none;
+}
+
+fn saveCell(tv: *TableView) Allocator.Error!Action {
+    if (tv.editBlocked()) |reason| return .{ .notice = reason };
+    const b = tv.browse.?;
+    const text = tv.filter_editor.text();
+    const value = if (tv.cell_null) null else text;
+    const old = tv.currentValue();
+    if ((old == null and value == null) or (old != null and value != null and std.mem.eql(u8, old.?, value.?))) {
+        tv.editing_cell = false;
+        return .none;
+    }
+    if (b.kind == .postgres and std.mem.indexOfScalar(u8, text, 0) != null) return .{ .notice = "PostgreSQL values cannot contain NUL" };
+    const a = tv.frame_arena.allocator();
+    const row = tv.result.rows[tv.view.items[tv.row]];
+    const keys = try a.alloc(schema.UpdateKey, tv.primary_key.items.len);
+    for (tv.primary_key.items, keys) |pk, *key| {
+        const ci = for (tv.result.columns, 0..) |name, i| {
+            if (std.mem.eql(u8, name, pk)) break i;
+        } else unreachable; // editBlocked checked every key column.
+        key.* = .{ .column = pk, .value = row[ci].?, .sqlite_integer = tv.sqliteType(ci) == .integer };
+    }
+    const sql = try schema.updateCellSql(a, b.kind, b.table, tv.result.columns[tv.curCol()], value, keys);
+    const owned = try tv.gpa.dupe(u8, sql);
+    tv.editing_cell = false;
+    tv.detail = false;
+    return .{ .update_cell = owned };
 }
 
 test "browse controls reload pages and require confirmation to delete" {
@@ -1549,7 +1663,9 @@ pub fn draw(tv: *TableView, win: vaxis.Window) Allocator.Error!void {
     try tv.drawFooter(a, win.child(.{ .y_off = @intCast(win.height - footer_h), .height = footer_h }), last_col);
     if (tv.editing_filter) tv.drawCompletion(win, win.height - footer_h);
 
-    if (tv.detail) try tv.drawDetail(a, win);
+    if (tv.editing_cell) {
+        try tv.drawCellEditor(a, win);
+    } else if (tv.detail) try tv.drawDetail(a, win);
     if (tv.chooser != null) try tv.drawChooser(a, win);
     if (tv.confirm_delete) |sql| try tv.drawConfirmDelete(a, win, sql);
 }
@@ -1844,6 +1960,11 @@ fn drawFooter(tv: *TableView, a: Allocator, win: vaxis.Window, last_col: usize) 
     }
 
     if (win.height > 1) {
+        const show_edit = if (tv.browse) |b|
+            b.access == .full and b.kind != .clickhouse and tv.primary_key.items.len > 0 and tv.chooser == null and !tv.editing_filter and tv.fk_result == null
+        else
+            false;
+        const hint_width = win.width -| @as(u16, if (show_edit) 10 else 0);
         const hint: []const u8 = if (tv.chooser != null)
             " space hide/show · enter jump · a all · o only · esc close"
         else if (tv.editing_filter and tv.completion.items.len > 0)
@@ -1854,19 +1975,22 @@ fn drawFooter(tv: *TableView, a: Allocator, win: vaxis.Window, last_col: usize) 
             (if (win.width >= 52) " ↑↓ fields · enter full value · y copy · f/esc close" else if (win.width >= 32) " ↑↓ fields · enter full · f close" else " ↑↓ fields · f close")
         else if (tv.browse == null)
             " / filter · s sort · c columns · y copy · e export · q back"
-        else if (win.width >= 87)
+        else if (hint_width >= 87)
             " r/F5 refresh · w schema · f FK · / filter · s sort · c cols · y copy · e export · q back"
-        else if (win.width >= 55)
+        else if (hint_width >= 55)
             " r refresh · w schema · / filter · s sort · q back"
-        else if (win.width >= 32)
+        else if (hint_width >= 32)
             " r refresh · w schema · q back"
-        else if (win.width >= 21)
+        else if (hint_width >= 21)
             " r refresh · q back"
-        else if (win.width >= 18)
+        else if (hint_width >= 18)
             " r reload · q back"
         else
             " r/F5 · q";
-        _ = win.print(&.{.{ .text = hint, .style = theme.plain }}, .{ .row_offset = 1, .wrap = .none });
+        _ = win.print(&.{
+            .{ .text = if (show_edit) " F2 edit ·" else "", .style = theme.plain },
+            .{ .text = hint, .style = theme.plain },
+        }, .{ .row_offset = 1, .wrap = .none });
     }
 }
 
@@ -1894,7 +2018,7 @@ fn drawDetail(tv: *TableView, a: Allocator, win: vaxis.Window) Allocator.Error!v
     const col_name = result.columns[column];
     _ = box.print(&.{
         .{ .text = col_name, .style = theme.accent_bold },
-        .{ .text = "  esc close · y copy · ↑↓ scroll", .style = theme.dim },
+        .{ .text = if (tv.editBlocked() == null) "  e edit · y copy · esc close · ↑↓ scroll" else "  esc close · y copy · ↑↓ scroll", .style = theme.dim },
     }, .{ .row_offset = 0, .wrap = .none });
 
     const body_h = box.height -| 2;
@@ -1903,6 +2027,56 @@ fn drawDetail(tv: *TableView, a: Allocator, win: vaxis.Window) Allocator.Error!v
         if (i >= body_h) break;
         _ = box.print(line, .{ .row_offset = @intCast(i + 2), .wrap = .none });
     }
+}
+
+fn drawCellEditor(tv: *TableView, a: Allocator, win: vaxis.Window) Allocator.Error!void {
+    const w: u16 = @min(win.width -| 2, 100);
+    const h: u16 = @min(win.height, 18);
+    const box = win.child(.{
+        .x_off = @intCast((win.width -| w) / 2),
+        .y_off = @intCast((win.height -| h) / 2),
+        .width = w,
+        .height = h,
+        .border = .{ .where = .all, .style = theme.border_focus },
+    });
+    box.clear();
+    _ = box.print(&.{
+        .{ .text = "Edit ", .style = theme.accent_bold },
+        .{ .text = tv.result.columns[tv.curCol()], .style = theme.accent_bold },
+        .{ .text = if (tv.cell_null) " · NULL" else "", .style = theme.null_value },
+    }, .{ .wrap = .none });
+    const body = box.child(.{ .y_off = 2, .height = box.height -| @as(u16, if (tv.notice == null) 4 else 5) });
+    if (body.height > 0 and body.width > 0) {
+        const e = &tv.filter_editor;
+        const cursor_start = e.lineStart(e.cursor);
+        const cursor_line = std.mem.count(u8, e.text()[0..cursor_start], "\n");
+        const first = cursor_line -| (body.height - 1);
+        var lines = std.mem.splitScalar(u8, e.text(), '\n');
+        var index: usize = 0;
+        while (lines.next()) |raw| : (index += 1) {
+            if (index < first) continue;
+            if (index >= first + body.height) break;
+            const line = try render.singleLine(a, raw);
+            var start: usize = 0;
+            const y: u16 = @intCast(index - first);
+            if (index == cursor_line) {
+                const prefix = try render.singleLine(a, e.text()[cursor_start..e.cursor]);
+                var cursor_width = render.displayWidth(prefix);
+                var it = vaxis.unicode.graphemeIterator(prefix);
+                while (cursor_width >= body.width) {
+                    const g = it.next() orelse break;
+                    cursor_width -|= render.displayWidth(g.bytes(prefix));
+                    start = g.start + g.bytes(prefix).len;
+                }
+                body.showCursor(@intCast(@min(cursor_width, body.width - 1)), y);
+                body.setCursorShape(.beam);
+            }
+            _ = body.printSegment(.{ .text = line[start..] }, .{ .row_offset = y, .wrap = .none });
+        }
+    }
+    if (tv.notice) |notice| _ = box.printSegment(.{ .text = notice, .style = theme.warn }, .{ .row_offset = box.height -| 3, .wrap = .none });
+    _ = box.printSegment(.{ .text = "enter save · esc cancel · ctrl+n NULL", .style = theme.dim }, .{ .row_offset = box.height -| 2, .wrap = .none });
+    _ = box.printSegment(.{ .text = "ctrl+j newline · ctrl+v paste", .style = theme.dim }, .{ .row_offset = box.height -| 1, .wrap = .none });
 }
 
 /// Column chooser: a checklist of all columns over the grid.

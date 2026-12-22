@@ -714,6 +714,66 @@ pub fn deleteRowSql(
     return out.items;
 }
 
+pub const UpdateKey = struct {
+    column: []const u8,
+    value: []const u8,
+    sqlite_integer: bool = false,
+};
+
+/// Update one cell using the original primary key, including every composite-key column.
+pub fn updateCellSql(a: Allocator, kind: Kind, table: []const u8, column: []const u8, value: ?[]const u8, keys: []const UpdateKey) Allocator.Error![]const u8 {
+    std.debug.assert(keys.len > 0);
+    var out: std.ArrayList(u8) = .empty;
+    const literal = if (value) |v| try updateLiteral(a, kind, v) else "NULL";
+    try out.print(a, "UPDATE {s} SET {s} = {s} WHERE ", .{ try quoteName(a, kind, table), try quoteIdent(a, kind, column), literal });
+    for (keys, 0..) |key, i| {
+        if (i > 0) try out.appendSlice(a, " AND ");
+        const col = try quoteIdent(a, kind, key.column);
+        switch (kind) {
+            // Comparing the protocol's text as bytes avoids numeric comparison through DOUBLE.
+            .mysql => try out.print(a, "{s} = {s} AND CAST({s} AS BINARY) = {s}", .{ col, try updateLiteral(a, kind, key.value), col, try hexLiteral(a, key.value) }),
+            .sqlite => {
+                const v = try updateLiteral(a, kind, key.value);
+                if (key.sqlite_integer) {
+                    try out.print(a, "{s} = CAST({s} AS INTEGER) AND typeof({s}) = 'integer'", .{ col, v, col });
+                } else {
+                    try out.print(a, "{s} = {s} AND typeof({s}) = 'text'", .{ col, v, col });
+                }
+            },
+            .postgres => try out.print(a, "{s} = {s}", .{ col, try updateLiteral(a, kind, key.value) }),
+            .clickhouse => unreachable,
+        }
+    }
+    return out.items;
+}
+
+fn hexLiteral(a: Allocator, value: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "X'");
+    for (value) |byte| try out.print(a, "{x:0>2}", .{byte});
+    try out.append(a, '\'');
+    return out.items;
+}
+
+fn updateLiteral(a: Allocator, kind: Kind, value: []const u8) Allocator.Error![]const u8 {
+    // Keep literal contents independent of the server's backslash escape settings.
+    if (kind == .mysql and std.mem.indexOfAny(u8, value, "\\\x00") != null)
+        return std.fmt.allocPrint(a, "CONVERT({s} USING utf8mb4)", .{try hexLiteral(a, value)});
+    if (kind == .sqlite and std.mem.indexOfScalar(u8, value, 0) != null)
+        return std.fmt.allocPrint(a, "CAST({s} AS TEXT)", .{try hexLiteral(a, value)});
+    if (kind == .postgres and std.mem.indexOfScalar(u8, value, '\\') != null) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "E'");
+        for (value) |byte| {
+            if (byte == '\'' or byte == '\\') try out.append(a, byte);
+            try out.append(a, byte);
+        }
+        try out.append(a, '\'');
+        return out.items;
+    }
+    return quoteLiteral(a, kind, value);
+}
+
 pub fn countSql(a: Allocator, kind: Kind, table: []const u8, filter: ?[]const u8) Allocator.Error![]const u8 {
     const where: []const u8 = if (filter) |f|
         (if (std.mem.trim(u8, f, " \t").len > 0) try std.fmt.allocPrint(a, " where {s}", .{f}) else "")
@@ -840,6 +900,24 @@ test "delete row sql" {
     try testing.expectEqualStrings(
         "DELETE FROM `t` WHERE `name` = 'O''Brien\\\\'",
         try deleteRowSql(a, .mysql, "t", &.{"name"}, &.{"O'Brien\\"}),
+    );
+}
+
+test "update cell quotes table, column, values and original primary key" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        "UPDATE \"sales\".\"orders\" SET \"note\" = E'O''Brien\\\\' WHERE \"tenant\" = 'a' AND \"id\" = '42'",
+        try updateCellSql(a, .postgres, "sales.orders", "note", "O'Brien\\", &.{ .{ .column = "tenant", .value = "a" }, .{ .column = "id", .value = "42" } }),
+    );
+    try testing.expectEqualStrings(
+        "UPDATE `orders` SET `note` = CONVERT(X'615c27' USING utf8mb4) WHERE `id` = '42' AND CAST(`id` AS BINARY) = X'3432'",
+        try updateCellSql(a, .mysql, "orders", "note", "a\\'", &.{.{ .column = "id", .value = "42" }}),
+    );
+    try testing.expectEqualStrings(
+        "UPDATE \"orders\" SET \"note\" = NULL WHERE \"id\" = CAST('42' AS INTEGER) AND typeof(\"id\") = 'integer'",
+        try updateCellSql(a, .sqlite, "orders", "note", null, &.{.{ .column = "id", .value = "42", .sqlite_integer = true }}),
     );
 }
 

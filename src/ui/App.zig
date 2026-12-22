@@ -132,6 +132,7 @@ const JobKind = union(enum) {
     browse_fk,
     /// A confirmed single-row DELETE from the table viewer.
     browse_delete,
+    browse_update,
     cache,
 };
 
@@ -529,10 +530,7 @@ fn handleEventInner(app: *App, event: Event) !void {
                 app.closePopup();
                 app.exit_armed = false;
             }
-            if (app.filterEditor()) |editor| {
-                try editor.insertPaste(text);
-                app.table_view.?.completion.clearRetainingCapacity();
-            }
+            if (app.tableEditor() != null) try app.table_view.?.insertEditorPaste(text);
         },
         .focus_in => app.focused = true,
         .focus_out => app.focused = false,
@@ -544,10 +542,10 @@ fn handleEventInner(app: *App, event: Event) !void {
     }
 }
 
-fn filterEditor(app: *App) ?*Editor {
+fn tableEditor(app: *App) ?*Editor {
     if (app.mode == .table) {
         if (app.table_view) |tv| {
-            if (tv.editing_filter) return &tv.filter_editor;
+            if (tv.editing_filter or tv.editing_cell) return &tv.filter_editor;
         }
     }
     return null;
@@ -606,7 +604,7 @@ test "WHERE accepts paste events and bracketed paste without submitting" {
 }
 
 fn handleMouse(app: *App, m: vaxis.Mouse) !void {
-    if (m.button == .right and m.type == .press and app.filterEditor() != null) {
+    if (m.button == .right and m.type == .press and app.tableEditor() != null) {
         return app.vx.requestSystemClipboard(app.tty.writer());
     }
     var vertical: isize = 0;
@@ -670,15 +668,15 @@ fn handleKey(app: *App, key: vaxis.Key) !void {
             if (key.text) |text| _ = try p.handleKey(.{ .codepoint = 0, .text = text });
             return;
         }
-        if (app.filterEditor()) |editor| {
+        if (app.tableEditor() != null) {
+            const tv = app.table_view.?;
             if (key.matches(vaxis.Key.enter, .{}) or key.matches('j', .{ .ctrl = true })) {
-                try editor.insertPaste("\n");
+                try tv.insertEditorPaste("\n");
             } else if (key.matches(vaxis.Key.tab, .{})) {
-                try editor.insertPaste("\t");
+                try tv.insertEditorPaste("\t");
             } else if (key.text) |text| {
-                try editor.insertPaste(text);
+                try tv.insertEditorPaste(text);
             }
-            app.table_view.?.completion.clearRetainingCapacity();
             return;
         }
         if (app.mode != .console and app.mode != .config) return;
@@ -694,9 +692,9 @@ fn handleKey(app: *App, key: vaxis.Key) !void {
 
     const paste_key = key.matches('v', .{ .ctrl = true }) or key.matches('v', .{ .ctrl = true, .shift = true }) or
         key.matches('v', .{ .super = true });
-    const filtering = app.filterEditor() != null;
-    if ((paste_key and (filtering or app.mode == .console or app.mode == .config)) or
-        (filtering and key.matches('s', .{ .ctrl = true })))
+    const table_editing = app.tableEditor() != null;
+    if ((paste_key and (table_editing or app.mode == .console or app.mode == .config)) or
+        (table_editing and key.matches('s', .{ .ctrl = true })))
     {
         app.exit_armed = false;
         return app.vx.requestSystemClipboard(app.tty.writer());
@@ -1193,7 +1191,7 @@ fn handleTableKey(app: *App, key: vaxis.Key) !void {
         }
         return;
     }
-    if (key.matches('e', .{}) and !tv.editing_filter and tv.chooser == null and !tv.detail and tv.confirm_delete == null) {
+    if (key.matches('e', .{}) and !tv.editing_filter and !tv.editing_cell and tv.chooser == null and !tv.detail and tv.confirm_delete == null) {
         app.export_table = true;
         app.setPicker(try Picker.init(app.gpa, .export_format, "Export current view · retained rows and visible columns", &.{ .{ .label = "CSV" }, .{ .label = "JSON" } }, false));
         return;
@@ -1201,10 +1199,10 @@ fn handleTableKey(app: *App, key: vaxis.Key) !void {
     const action = try tv.handleKey(key);
     // After a failed reconnect the viewer stays open without a connection.
     if (app.conn == null) switch (action) {
-        .reload, .count, .describe, .follow_fk, .delete_row => {
+        .reload, .count, .describe, .follow_fk, .delete_row, .update_cell => {
             switch (action) {
                 .reload => tv.revertPendingBrowse(),
-                .follow_fk, .delete_row => |sql| app.gpa.free(sql),
+                .follow_fk, .delete_row, .update_cell => |sql| app.gpa.free(sql),
                 else => {},
             }
             tv.notice = "not connected — close with q and use /connect";
@@ -1241,6 +1239,17 @@ fn handleTableKey(app: *App, key: vaxis.Key) !void {
                 return;
             }
             const job = try app.newJob(.browse_delete);
+            errdefer if (app.job != job) app.destroyJob(job);
+            job.sqls = try job.arena.allocator().dupe([]const u8, &.{try job.arena.allocator().dupe(u8, sql)});
+            try app.startJob(job);
+        },
+        .update_cell => |sql| {
+            defer app.gpa.free(sql);
+            if (app.conn.?.access != .full or (if (app.conn_params) |p| p.access != .full else false)) {
+                tv.notice = "cell editing requires full access";
+                return;
+            }
+            const job = try app.newJob(.browse_update);
             errdefer if (app.job != job) app.destroyJob(job);
             job.sqls = try job.arena.allocator().dupe([]const u8, &.{try job.arena.allocator().dupe(u8, sql)});
             try app.startJob(job);
@@ -2607,6 +2616,7 @@ fn jobTask(app: *App, job: *Job) void {
         const result = conn.queryOpts(app.gpa, sql, .{
             .max_rows = job.max_rows,
             .max_bytes = @min((db.QueryOptions{}).max_bytes, remaining),
+            .retain_cell_types = job.kind == .browse_open or job.kind == .browse_reload,
         });
         const ms = t0.untilNow(app.io, .awake).toMilliseconds();
         if (result) |r| {
@@ -3281,7 +3291,7 @@ fn processJob(app: *App, job: *Job) !void {
                     };
                     if (app.table_view) |old| old.deinit();
                     app.table_view = tv;
-                    // Primary key (second query) enables row deletion.
+                    // Primary key (second query) enables row deletion and cell editing.
                     if (job.outcomes.items.len > 1) switch (job.outcomes.items[1]) {
                         .result => |pk| {
                             var names: std.ArrayList([]const u8) = .empty;
@@ -3313,14 +3323,14 @@ fn processJob(app: *App, job: *Job) !void {
                 .canceled => try app.transcript.addMessage(.warn, "canceled", .{}),
             }
         },
-        .browse_delete => {
+        .browse_delete, .browse_update => {
             const tv = app.table_view orelse return;
             if (job.outcomes.items.len == 0) return;
             switch (job.outcomes.items[0]) {
                 .result => |r| {
                     const n = r.result.affected_rows orelse 0;
                     app.notice.clearRetainingCapacity();
-                    try app.notice.print(app.gpa, "{d} row{s} deleted", .{ n, if (n == 1) "" else "s" });
+                    try app.notice.print(app.gpa, "{d} row{s} {s}", .{ n, if (n == 1) "" else "s", if (job.kind == .browse_delete) "deleted" else "updated" });
                     tv.notice = app.notice.items;
                     if (tv.browse) |*b| b.total = null;
                     try app.startBrowseReload();
@@ -3858,7 +3868,7 @@ fn startBrowse(app: *App, table: []const u8, filter: []const u8) !void {
         .database_color = app.conn_color,
         .filter = try a.dupe(u8, filter),
         .kind = kind,
-        .read_only = params.access == .read_only,
+        .access = if (params.access == .full) app.conn.?.access else params.access,
     };
     job.kind = .{ .browse_open = b };
     job.sqls = try a.dupe([]const u8, &.{
@@ -3869,6 +3879,110 @@ fn startBrowse(app: *App, table: []const u8, filter: []const u8) !void {
     });
     job.stop_on_error = false;
     try app.startJob(job);
+}
+
+test "browse edits cells from the grid and full value with full access only" {
+    const a = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try @import("../db/sqlite.zig").connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = undefined,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = conn,
+        .conn_params = .{ .kind = .sqlite, .database = ":memory:" },
+        .conn_name = "test",
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+    var setup = try conn.query(a, "create table people(tenant text, id, name text, primary key(tenant,id)); insert into people values ('O''Brien', 1, 'Alice'), ('O''Brien', '1', 'Bob'), ('other', 1, 'Other');");
+    setup.deinit();
+    try app.startBrowse("people", "tenant = 'O''Brien'");
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    const tv = app.table_view.?;
+    tv.col = 1;
+    try app.handleKey(.{ .codepoint = 's' });
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    tv.col = 0;
+    try app.handleKey(.{ .codepoint = 'x' }); // The hidden key remains part of the row identity.
+    tv.col = 1;
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(tv.detail);
+    const copied = try tv.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(copied == .copy);
+    try std.testing.expectEqualStrings("Alice", copied.copy);
+    try app.handleKey(.{ .codepoint = 'e' });
+    try std.testing.expect(tv.editing_cell);
+    try std.testing.expectEqualStrings("Alice", tv.filter_editor.text());
+    try app.handleKey(.{ .codepoint = 'u', .mods = .{ .ctrl = true } });
+    const replacement = "O'Brien\\\n\t; DELETE FROM people; --";
+    try app.handleEvent(.{ .paste = try a.dupe(u8, replacement) });
+    {
+        var screen = try vaxis.Screen.init(a, .{ .cols = 32, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(a);
+        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 32, .height = 12, .screen = &screen };
+        try tv.draw(win);
+        try std.testing.expectEqualStrings("E", screen.readCell(2, 1).?.char.grapheme);
+        try std.testing.expect(screen.cursor_vis);
+        try std.testing.expectEqual(vaxis.Cell.CursorShape.beam, screen.cursor_shape);
+    }
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expectEqualStrings(replacement, tv.result.rows[0][2].?);
+    try std.testing.expectEqualStrings("Bob", tv.result.rows[1][2].?);
+    try std.testing.expect(tv.hidden.items[0]);
+    try std.testing.expectEqualStrings("tenant = 'O''Brien'", tv.browse.?.filter);
+    try app.handleKey(.{ .codepoint = vaxis.Key.f2 });
+    try app.handleKey(.{ .codepoint = 'n', .mods = .{ .ctrl = true } });
+    try app.handleKey(.{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!tv.editing_cell);
+    try std.testing.expect(app.job == null);
+    try std.testing.expectEqualStrings(replacement, tv.result.rows[0][2].?);
+    try app.handleKey(.{ .codepoint = vaxis.Key.f2 });
+    try app.handleKey(.{ .codepoint = 'n', .mods = .{ .ctrl = true } });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(tv.result.rows[0][2] == null);
+    try app.handleKey(.{ .codepoint = vaxis.Key.f2 });
+    try std.testing.expect(tv.cell_null);
+    try app.handleKey(.{ .codepoint = 'n', .mods = .{ .ctrl = true } });
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expectEqualStrings("", tv.result.rows[0][2].?);
+
+    // Recheck the live access mode even if it changed after the editor opened.
+    try app.handleKey(.{ .codepoint = vaxis.Key.f2 });
+    try tv.filter_editor.setText("refused");
+    app.conn_params.?.access = .read_only;
+    try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(app.job == null);
+    try std.testing.expectEqualStrings("cell editing requires full access", tv.notice.?);
+
+    for ([_]conninfo.Access{ .read_only, .read_delete }) |access| {
+        tv.browse.?.access = access;
+        app.conn_params.?.access = access;
+        try app.handleKey(.{ .codepoint = vaxis.Key.f2 });
+        try std.testing.expect(!tv.editing_cell);
+        try app.handleKey(.{ .codepoint = vaxis.Key.enter });
+        try app.handleKey(.{ .codepoint = 'e' });
+        try std.testing.expect(!tv.editing_cell);
+        try std.testing.expect(app.job == null);
+        try std.testing.expectEqualStrings("cell editing requires full access", tv.notice.?);
+        try app.handleKey(.{ .codepoint = vaxis.Key.escape });
+    }
+    var check = try conn.query(a, "select name from people where tenant = 'other'");
+    defer check.deinit();
+    try std.testing.expectEqualStrings("Other", check.rows[0][0].?);
+    var unchanged = try conn.query(a, "select name from people where tenant = 'O''Brien' and typeof(id) = 'integer'");
+    defer unchanged.deinit();
+    try std.testing.expectEqualStrings("", unchanged.rows[0][0].?);
 }
 
 fn databaseLabel(params: conninfo.Params, connection_name: []const u8) []const u8 {

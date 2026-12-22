@@ -20,7 +20,7 @@ access = "read_delete"
 
 | Mode | Allowed operations |
 | --- | --- |
-| `"read_only"` | Reading queries such as `SELECT`, `WITH`, `SHOW`, and `EXPLAIN`; row deletion in `/browse` is disabled |
+| `"read_only"` | Reading queries such as `SELECT`, `WITH`, `SHOW`, and `EXPLAIN`; row deletion and cell editing in `/browse` are disabled |
 | `"read_delete"` | Reading queries and `DELETE … WHERE …`, including confirmed row deletion in `/browse` |
 | `"full"` | All operations; the default when no access setting is present |
 
@@ -31,7 +31,7 @@ DROP SCHEMA IF EXISTS public CASCADE;
 CREATE SCHEMA IF NOT EXISTS public;
 ```
 
-zpeek checks an entire SQL script before executing it. A forbidden statement prevents the whole script from running. Browse filters may only read in every mode; use the SQL prompt for writes. Restricted modes accept only known metadata-reading PRAGMAs, and reject executable MySQL comments and deletes nested in CTEs.
+zpeek checks an entire SQL script before executing it. A forbidden statement prevents the whole script from running. Browse filters may only read in every mode. Cell editing in `/browse` requires `full` access. Restricted modes accept only known metadata-reading PRAGMAs, and reject executable MySQL comments and deletes nested in CTEs.
 
 ## Confirmation in full mode
 

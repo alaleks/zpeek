@@ -6,6 +6,7 @@ const Io = std.Io;
 const conninfo = @import("../conninfo.zig");
 const lexer = @import("../sql/lexer.zig");
 pub const Kind = conninfo.Kind;
+pub const SqliteType = enum { integer, real, text, blob, null_value };
 
 const sqlite = @import("sqlite.zig");
 const postgres = @import("postgres.zig");
@@ -18,6 +19,8 @@ pub const Result = struct {
     columns: []const []const u8 = &.{},
     /// PostgreSQL boolean columns; empty when the driver does not provide types.
     boolean_columns: []const bool = &.{},
+    /// Original SQLite storage classes in row-major order, when requested.
+    sqlite_types: []const SqliteType = &.{},
     rows: []const []const ?[]const u8 = &.{},
     row_storage: ?struct { gpa: Allocator, allocation: [][]const ?[]const u8 } = null,
     /// Rows changed by INSERT/UPDATE/DELETE when the server reports it.
@@ -182,6 +185,7 @@ test "packed rows preserve nulls and empty values and respect the byte budget" {
 pub const QueryOptions = struct {
     max_rows: usize = std.math.maxInt(usize),
     max_bytes: usize = 16 * 1024 * 1024,
+    retain_cell_types: bool = false,
 };
 
 test "short results fit in a small allocation budget" {

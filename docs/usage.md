@@ -75,6 +75,7 @@ Headers identify key columns: `PK` means primary key, `UQ` means a column belong
 | `w` | Show the table's columns, indexes and constraints with long values wrapped; `esc` returns to the same browse view |
 | `n` / `p` | Next / previous page |
 | `enter` | Show the full cell value |
+| `F2` / `e` in the full cell value | Edit the selected cell (`F2` also works in the grid) |
 | `f` on an FK cell | Preview the referenced row below the table |
 | `↑` / `↓` or `J` / `K` in FK preview | Select a field in the related row |
 | `enter` / `y` in FK preview | Show the full selected value / copy it |
@@ -86,6 +87,8 @@ Headers identify key columns: `PK` means primary key, `UQ` means a column belong
 | `q` / `esc` | Return to the console |
 
 Row deletion requires a primary key and is unavailable for ClickHouse or read-only connections. See [deletion safeguards](security.md#deleting-rows).
+
+Cell editing requires `full` access and a primary key, and is available for PostgreSQL, MySQL and SQLite. The editor starts with the current value. Press `enter` to save and reload the page, `esc` to cancel, `ctrl+n` to toggle SQL NULL, and `ctrl+j` to insert a newline. Empty text and NULL are separate values. Primary keys with NULL or values that the client cannot represent losslessly require an SQL statement.
 
 Browse mode asks the database to sort rows. The query-result viewer sorts its saved rows locally. In ascending order, numbers come first, followed by text, with NULLs last. Descending order reverses that order. Large signed 64-bit integers keep their exact order; values such as NaN are treated as text.
 
