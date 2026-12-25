@@ -3176,6 +3176,79 @@ fn finishJob(app: *App) void {
     }
 }
 
+test "uncertain cancel closes the old connection before starting any follow-up job" {
+    const Fake = struct {
+        closed: std.atomic.Value(bool) = .init(false),
+        queries: std.atomic.Value(usize) = .init(0),
+        used_after_close: std.atomic.Value(bool) = .init(false),
+
+        const vtable: db.Connection.VTable = .{ .query = query, .last_error = lastError, .cancel = cancel, .close = close };
+
+        fn query(ptr: *anyopaque, a: Allocator, _: []const u8, _: db.QueryOptions) db.QueryError!db.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = std.testing.io;
+            if (self.closed.load(.acquire)) {
+                self.used_after_close.store(true, .release);
+            } else {
+                io.sleep(.fromMilliseconds(50), .awake) catch {};
+                if (self.closed.load(.acquire)) self.used_after_close.store(true, .release);
+            }
+            _ = self.queries.fetchAdd(1, .acq_rel);
+            var result: db.Result = .{ .arena = .init(a) };
+            errdefer result.deinit();
+            result.status = try result.arena.allocator().dupe(u8, "CREATE TABLE");
+            return result;
+        }
+
+        fn lastError(_: *anyopaque) []const u8 {
+            return "";
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn close(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.closed.store(true, .release);
+        }
+    };
+
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var fake: Fake = .{};
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = .{ .ptr = &fake, .vtable = &Fake.vtable, .kind = .postgres },
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+
+    const job = try app.newJob(.console);
+    errdefer if (app.job != job) app.destroyJob(job);
+    job.sqls = &.{"create table t(x)"};
+    job.cancel_future = try app.io.concurrent(struct {
+        fn timedOut() bool {
+            return false;
+        }
+    }.timedOut, .{});
+    try app.startJob(job);
+    try app.loop.postEvent(.cancel_done);
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+
+    try std.testing.expect(app.conn == null);
+    try std.testing.expect(fake.closed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), fake.queries.load(.acquire));
+    try std.testing.expect(!fake.used_after_close.load(.acquire));
+}
+
 fn processJob(app: *App, job: *Job) !void {
     switch (job.kind) {
         .connect => |c| {
@@ -3240,7 +3313,7 @@ fn processJob(app: *App, job: *Job) !void {
                     .canceled => try app.transcript.addMessage(.warn, "canceled", .{}),
                 }
             }
-            if (ddl and !job.connection_lost) try app.startCacheLoad(false);
+            if (ddl and !job.connection_lost and !job.cancel_uncertain) try app.startCacheLoad(false);
         },
         .list => |obj| {
             const o = if (job.outcomes.items.len > 0) job.outcomes.items[0] else return;
@@ -3333,7 +3406,7 @@ fn processJob(app: *App, job: *Job) !void {
                     try app.notice.print(app.gpa, "{d} row{s} {s}", .{ n, if (n == 1) "" else "s", if (job.kind == .browse_delete) "deleted" else "updated" });
                     tv.notice = app.notice.items;
                     if (tv.browse) |*b| b.total = null;
-                    try app.startBrowseReload();
+                    if (!job.connection_lost and !job.cancel_uncertain) try app.startBrowseReload();
                 },
                 .failed => |msg| {
                     app.notice.clearRetainingCapacity();
