@@ -132,6 +132,16 @@ zpeek prod -e 'select id, name from users' --format json > users.json
 
 Shell redirection controls these files and can overwrite them. Export uses retained results, with the limits below; it does not rerun SQL. Truncated source results are reported explicitly.
 
+For very large queries, `--stream` (with `-e`) sends rows straight to stdout as the server produces them instead of buffering the result first. Memory stays constant regardless of table size, the first row and CSV header are flushed immediately, and no 16 MiB result cap applies. Status and elapsed time go to stderr. If stdout closes early (for example `| head`), zpeek stops the query and exits cleanly.
+
+```sh
+zpeek prod -e 'select id, name from users' --stream
+zpeek prod -e 'select id, name from users' --format csv --stream > users.csv
+zpeek prod -e 'select id, name from users' --format json --stream > users.json
+```
+
+CSV and JSON formatting matches non-streaming export. Streaming `table` format works in the terminal with fixed column widths derived from column names (up to 40 characters) and streams rows without computing whole-result widths. Multi-statement streams write CSV headers per result set and separate JSON arrays per result set. JSON still requires unique column names within each result set. A ClickHouse query that fails after sending rows returns an error but may leave partial output; older servers without exception-tag framing can include the server error text in that output.
+
 ## Timing and affected rows
 
 Interactive statement results show elapsed milliseconds and the affected-row count when the driver reports it, including zero affected rows. Table and plan viewers also show the query duration in their footer. CLI table output shows these metrics; `--format csv`/`json` sends them to stderr so exported data stays parseable.

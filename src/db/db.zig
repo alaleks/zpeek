@@ -71,7 +71,23 @@ pub const RowBuffer = struct {
     }
 };
 
-/// Helper used by drivers to accumulate rows into a Result.
+pub const StreamError = error{StreamStopped} || Allocator.Error;
+
+/// Delivers rows in borrowed batches as the server produces them. Row slices are
+/// valid only until the callback returns. Column names remain
+/// valid until the next result set. Returning `error.StreamStopped` aborts the
+/// query immediately (the connection may be closed by the driver). Columns
+/// arrive in an empty `rows` batch before the result's rows.
+pub const StreamOptions = struct {
+    ctx: ?*anyopaque = null,
+    on_batch: *const fn (ctx: ?*anyopaque, columns: []const []const u8, rows: []const []const ?[]const u8) StreamError!void,
+    /// Row count per batch after the first batch (the first row is delivered immediately).
+    batch_rows: usize = 256,
+    /// Approximate payload size per batch in bytes.
+    batch_bytes: usize = 64 * 1024,
+};
+
+/// Helper used by drivers to accumulate rows into a Result, or deliver them in batches.
 pub const ResultBuilder = struct {
     result: Result,
     gpa: Allocator,
@@ -79,9 +95,14 @@ pub const ResultBuilder = struct {
     row_chunk: []align(@alignOf(?[]const u8)) u8 = &.{},
     next_chunk_bytes: usize = 8 * 1024,
     stored_bytes: usize = 0,
+    batch_arena: std.heap.ArenaAllocator,
+    stream: ?StreamOptions = null,
+    stream_rows: usize = 0,
+    batch_bytes: usize = 0,
+    batches_sent: usize = 0,
 
     pub fn init(gpa: Allocator) ResultBuilder {
-        return .{ .gpa = gpa, .result = .{ .arena = .init(gpa) } };
+        return .{ .gpa = gpa, .result = .{ .arena = .init(gpa) }, .batch_arena = .init(gpa) };
     }
 
     pub fn allocator(b: *ResultBuilder) Allocator {
@@ -89,22 +110,33 @@ pub const ResultBuilder = struct {
     }
 
     /// Discard the previous result before allocating metadata or rows for the next one.
-    pub fn resetResult(b: *ResultBuilder) void {
+    pub fn resetResult(b: *ResultBuilder) (Allocator.Error || error{StreamStopped})!void {
+        if (b.stream != null) try b.flushStream();
         _ = b.result.arena.reset(.free_all);
+        _ = b.batch_arena.reset(.free_all);
         b.rows.clearRetainingCapacity();
-        b.* = .{ .gpa = b.gpa, .result = .{ .arena = b.result.arena }, .rows = b.rows };
+        const gpa = b.gpa;
+        const arena = b.result.arena;
+        const batch_arena = b.batch_arena;
+        const rows = b.rows;
+        const stream = b.stream;
+        b.* = .{ .gpa = gpa, .result = .{ .arena = arena }, .batch_arena = batch_arena, .rows = rows, .stream = stream };
+    }
+
+    pub fn totalRows(b: *const ResultBuilder) usize {
+        return if (b.stream != null) b.stream_rows else b.rows.items.len;
     }
 
     pub fn allocRow(b: *ResultBuilder, ncols: usize, value_bytes: usize, opts: QueryOptions) Allocator.Error!?RowBuffer {
         const pointer_bytes = std.math.mul(usize, ncols, @sizeOf(?[]const u8)) catch return error.OutOfMemory;
         const row_bytes = std.math.add(usize, pointer_bytes, value_bytes) catch return error.OutOfMemory;
         if (!b.acceptsRow(row_bytes, opts)) return null;
-        const a = b.allocator();
+        const a = if (b.stream != null) b.batch_arena.allocator() else b.allocator();
         const alignment = @alignOf(?[]const u8);
         const padded_bytes = std.math.add(usize, row_bytes, alignment - 1) catch return error.OutOfMemory;
         const stride = std.mem.alignBackward(usize, padded_bytes, alignment);
         if (b.row_chunk.len < stride) {
-            const chunk_bytes = @max(stride, @min(b.next_chunk_bytes, opts.max_bytes - b.stored_bytes, stride *| (opts.max_rows - b.rows.items.len)));
+            const chunk_bytes = @max(stride, @min(b.next_chunk_bytes, opts.max_bytes - b.stored_bytes, stride *| (opts.max_rows - b.totalRows())));
             b.row_chunk = try a.alignedAlloc(u8, .of(?[]const u8), std.mem.alignBackward(usize, chunk_bytes, alignment));
             b.next_chunk_bytes = @min(64 * 1024, @max(b.next_chunk_bytes, stride) *| 2);
         }
@@ -115,14 +147,34 @@ pub const ResultBuilder = struct {
         return .{ .row = row, .remaining = data, .size = row_bytes };
     }
 
-    pub fn setColumns(b: *ResultBuilder, names: []const []const u8) Allocator.Error!void {
+    pub fn setColumns(b: *ResultBuilder, names: []const []const u8) (Allocator.Error || error{StreamStopped})!void {
+        if (b.stream != null) try b.flushStream();
         std.debug.assert(b.rows.items.len == 0);
         b.result.columns = names;
+        if (b.stream) |s| if (names.len > 0) try s.on_batch(s.ctx, names, &.{});
     }
 
-    pub fn commitRow(b: *ResultBuilder, row: RowBuffer) Allocator.Error!void {
+    pub fn commitRow(b: *ResultBuilder, row: RowBuffer) (Allocator.Error || error{StreamStopped})!void {
         try b.rows.append(b.gpa, row.row);
-        b.stored_bytes += row.size - row.remaining.len;
+        const added = row.size - row.remaining.len;
+        b.stored_bytes += added;
+        if (b.stream) |s| {
+            b.stream_rows += 1;
+            b.batch_bytes += added;
+            if (b.batches_sent == 0 or b.rows.items.len >= @max(s.batch_rows, 1) or b.batch_bytes >= @max(s.batch_bytes, 1)) try b.flushStream();
+        }
+    }
+
+    pub fn flushStream(b: *ResultBuilder) (Allocator.Error || error{StreamStopped})!void {
+        const s = b.stream orelse return;
+        if (b.rows.items.len > 0) {
+            try s.on_batch(s.ctx, b.result.columns, b.rows.items);
+            b.batches_sent += 1;
+        }
+        b.rows.clearRetainingCapacity();
+        _ = b.batch_arena.reset(.retain_capacity);
+        b.row_chunk = &.{};
+        b.batch_bytes = 0;
     }
 
     pub fn addRow(b: *ResultBuilder, row: []const ?[]const u8, opts: QueryOptions) Allocator.Error!void {
@@ -146,18 +198,26 @@ pub const ResultBuilder = struct {
 
     /// True when a result limit is reached; drivers then skip storing rows.
     pub fn full(b: *const ResultBuilder, opts: QueryOptions) bool {
-        return b.result.truncated or b.rows.items.len >= opts.max_rows or b.stored_bytes >= opts.max_bytes;
+        return b.result.truncated or b.totalRows() >= opts.max_rows or b.stored_bytes >= opts.max_bytes;
+    }
+
+    pub fn finishQuery(b: *ResultBuilder) (Allocator.Error || error{StreamStopped})!Result {
+        try b.flushStream();
+        return b.finish();
     }
 
     pub fn finish(b: *ResultBuilder) Result {
+        b.batch_arena.deinit();
+        b.batch_arena = .init(b.gpa);
         b.result.rows = b.rows.items;
         b.result.row_storage = .{ .gpa = b.gpa, .allocation = b.rows.allocatedSlice() };
-        b.result.retained_bytes +|= b.stored_bytes +| b.rows.capacity *| @sizeOf([]const ?[]const u8);
+        b.result.retained_bytes +|= (if (b.stream != null) 0 else b.stored_bytes) +| b.rows.capacity *| @sizeOf([]const ?[]const u8);
         b.rows = .empty;
         return b.result;
     }
 
     pub fn deinit(b: *ResultBuilder) void {
+        b.batch_arena.deinit();
         b.rows.deinit(b.gpa);
         b.result.deinit();
     }
@@ -186,6 +246,8 @@ pub const QueryOptions = struct {
     max_rows: usize = std.math.maxInt(usize),
     max_bytes: usize = 16 * 1024 * 1024,
     retain_cell_types: bool = false,
+    /// When set, rows are delivered to the callback and not retained in Result.rows.
+    stream: ?StreamOptions = null,
 };
 
 test "short results fit in a small allocation budget" {
@@ -261,6 +323,8 @@ pub const QueryError = error{
     ConnectionLost,
     Canceled,
     AccessDenied,
+    /// A streaming callback asked to stop the query early.
+    StreamStopped,
 } || Allocator.Error;
 
 pub const ConnectError = error{ConnectFailed} || Allocator.Error;
@@ -313,6 +377,12 @@ pub const Connection = struct {
         if (c.access.violation(sql, dialect) != null) return error.AccessDenied;
         if (c.access != .full and lexer.hasDeleteWithoutWhere(sql, dialect)) return error.AccessDenied;
         return c.vtable.query(c.ptr, gpa, sql, opts);
+    }
+
+    /// Streams rows to `opts.on_batch` with no row or byte cap and returns only
+    /// result metadata/status. `Result.rows` is empty; rows arrive via the callback.
+    pub fn streamQuery(c: Connection, gpa: Allocator, sql: []const u8, stream: StreamOptions) QueryError!Result {
+        return c.queryOpts(gpa, sql, .{ .max_bytes = std.math.maxInt(usize), .stream = stream });
     }
 
     pub fn cancel(c: Connection) void {
@@ -471,7 +541,7 @@ test "resetResult releases row memory and restores the byte budget" {
     try b.commitRow(row1);
     try std.testing.expect(b.full(opts));
 
-    b.resetResult();
+    try b.resetResult();
     try std.testing.expectEqual(@as(usize, 0), b.result.arena.queryCapacity());
     try b.setColumns(&.{"b"});
     try std.testing.expect(!b.full(opts));
@@ -483,6 +553,38 @@ test "resetResult releases row memory and restores the byte budget" {
     try std.testing.expect(!res.truncated);
     try std.testing.expectEqual(@as(usize, 1), res.rows.len);
     try std.testing.expectEqualStrings("ok", res.rows[0][0].?);
+}
+
+test "resetResult flushes a partial stream batch before the next result" {
+    const Collector = struct {
+        rows: usize = 0,
+        fn onBatch(ctx: ?*anyopaque, _: []const []const u8, rows: []const []const ?[]const u8) StreamError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rows += rows.len;
+        }
+    };
+
+    var collector: Collector = .{};
+    var b: ResultBuilder = .init(std.testing.allocator);
+    errdefer b.deinit();
+    b.stream = .{ .ctx = &collector, .on_batch = Collector.onBatch, .batch_rows = 256 };
+
+    try b.setColumns(&.{"first"});
+    var first = (try b.allocRow(1, 1, .{})).?;
+    first.put(0, "1");
+    try b.commitRow(first); // First row is sent immediately.
+    var pending = (try b.allocRow(1, 1, .{})).?;
+    pending.put(0, "2");
+    try b.commitRow(pending); // This row waits for the next batch.
+
+    try b.resetResult();
+    try b.setColumns(&.{"second"});
+    var last = (try b.allocRow(1, 1, .{})).?;
+    last.put(0, "3");
+    try b.commitRow(last);
+    var result = try b.finishQuery();
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 3), collector.rows);
 }
 
 fn buildOwnedRows(a: Allocator) !void {

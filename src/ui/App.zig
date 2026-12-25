@@ -2637,6 +2637,7 @@ fn jobTask(app: *App, job: *Job) void {
         } else |e| {
             const outcome: Outcome = switch (e) {
                 error.Canceled => .canceled,
+                error.StreamStopped => .canceled,
                 error.AccessDenied => .{ .failed = "connection access policy blocked this statement; nothing was run" },
                 error.OutOfMemory => .{ .failed = "out of memory" },
                 error.QueryFailed => .{ .failed = a.dupe(u8, conn.lastError()) catch "query failed" },

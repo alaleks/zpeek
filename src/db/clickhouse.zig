@@ -22,6 +22,8 @@ const BodySink = struct {
     opts: db.QueryOptions,
     line: std.ArrayList(u8) = .empty,
     pending_empty: usize = 0,
+    pending_exception_empty: usize = 0,
+    pending_exception: bool = false,
 
     fn feed(s: *BodySink, bytes: []const u8) !void {
         if (s.builder == null and bytes.len > s.opts.max_bytes -| s.response.body_bytes) return error.ResponseTooLarge;
@@ -69,8 +71,14 @@ const BodySink = struct {
     fn finish(s: *BodySink) !void {
         if (s.builder == null or s.builder.?.result.truncated) return;
         if (s.line.items.len > 0) try s.consumeLine(s.line.items);
+        if (s.pending_exception) {
+            s.pending_exception = false;
+            try s.flushExceptionEmpty();
+            try s.consumeDataLine("__exception__");
+        }
+        try s.flushExceptionEmpty();
         // Raw FORMAT output historically ignores trailing newlines.
-        if (s.pending_empty > 0 and s.builder.?.rows.items.len == 0) try s.rawRow("");
+        if (s.pending_empty > 0 and s.builder.?.totalRows() == 0) try s.rawRow("");
     }
 
     fn rawRow(s: *BodySink, line: []const u8) !void {
@@ -81,6 +89,43 @@ const BodySink = struct {
     }
 
     fn consumeLine(s: *BodySink, line: []const u8) !void {
+        const tag = s.response.exceptionTag();
+        // shortcut: servers without exception tags may append late errors as data; parse legacy framing if needed.
+        if (tag.len > 0) {
+            const control_line = std.mem.trimEnd(u8, line, "\r");
+            if (s.pending_exception) {
+                s.pending_exception = false;
+                if (std.mem.eql(u8, control_line, tag)) {
+                    s.pending_exception_empty = 0;
+                    return error.StreamQueryFailed;
+                }
+                try s.flushExceptionEmpty();
+                try s.consumeDataLine("__exception__");
+            }
+            if (std.mem.eql(u8, control_line, "__exception__")) {
+                s.pending_exception = true;
+                return;
+            }
+            if (control_line.len == 0) {
+                s.pending_exception_empty += 1;
+                return;
+            }
+            try s.flushExceptionEmpty();
+        }
+        return s.consumeDataLine(line);
+    }
+
+    fn flushExceptionEmpty(s: *BodySink) !void {
+        while (s.pending_exception_empty > 0) : (s.pending_exception_empty -= 1) {
+            if (std.mem.eql(u8, s.response.format(), "TabSeparatedWithNames")) {
+                try s.consumeDataLine("");
+            } else {
+                try s.rawRow("");
+            }
+        }
+    }
+
+    fn consumeDataLine(s: *BodySink, line: []const u8) !void {
         const b = s.builder.?;
         const a = b.allocator();
         if (!std.mem.eql(u8, s.response.format(), "TabSeparatedWithNames")) {
@@ -230,6 +275,7 @@ const Ch = struct {
         }
 
         var b: db.ResultBuilder = .init(gpa);
+        b.stream = opts.stream;
         errdefer b.deinit();
         const a = b.allocator();
         var resp = self.request(self.gpa, sql, &id, opts.max_rows, opts.max_bytes, true, true, &b) catch |first| retry: {
@@ -242,26 +288,32 @@ const Ch = struct {
             break :retry first;
         } catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.StreamStopped => return error.StreamStopped,
+            error.QueryFailed => return error.QueryFailed,
             error.StaleConnection => {
                 self.err.set(self.gpa, "ClickHouse closed the idle connection; check whether the statement ran before repeating it", .{});
                 return error.ConnectionLost;
             },
             error.ConnectFailed => return error.ConnectionLost,
             error.HeaderTooLarge => {
+                try b.flushStream();
                 self.err.set(self.gpa, "ClickHouse column header exceeds {d} bytes", .{(db.QueryOptions{}).max_bytes});
                 return error.QueryFailed;
             },
             error.ResponseTooLarge => {
+                try b.flushStream();
                 self.err.set(self.gpa, "ClickHouse response exceeds {d} bytes", .{opts.max_bytes});
                 return error.QueryFailed;
             },
             else => {
+                try b.flushStream();
                 if (self.err.slice().len == 0) self.err.set(self.gpa, "ClickHouse request failed: {t}", .{err});
                 return error.ConnectionLost;
             },
         };
         defer resp.deinit(self.gpa);
-        if (resp.status != 200 or resp.exceptionCode() != null) {
+        if (resp.status != 200 or resp.exceptionCode() != null or resp.exceptionTag().len > 0) {
+            try b.flushStream();
             const code = resp.exceptionCode() orelse "";
             self.err.set(self.gpa, "{s}", .{std.mem.trim(u8, resp.body.items, " \t\r\n")});
             return if (std.mem.eql(u8, code, query_was_cancelled)) error.Canceled else error.QueryFailed;
@@ -272,20 +324,20 @@ const Ch = struct {
             if (resp.written_rows) |n| if (n > 0) {
                 b.result.affected_rows = n;
                 b.result.status = try std.fmt.allocPrint(a, "OK, {d} row{s} written", .{ n, if (n == 1) "" else "s" });
-                return b.finish();
+                return b.finishQuery();
             };
             b.result.status = "OK";
-            return b.finish();
+            return b.finishQuery();
         }
 
         if (!std.mem.eql(u8, resp.format(), "TabSeparatedWithNames")) {
-            b.result.status = try std.fmt.allocPrint(a, "{d} lines ({s})", .{ b.rows.items.len, resp.format() });
-            return b.finish();
+            b.result.status = try std.fmt.allocPrint(a, "{d} lines ({s})", .{ b.totalRows(), resp.format() });
+            return b.finishQuery();
         }
 
-        const n = b.rows.items.len;
+        const n = b.totalRows();
         b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ n, if (b.result.truncated) "+" else "", if (n == 1) "" else "s" });
-        return b.finish();
+        return b.finishQuery();
     }
 
     const Response = struct {
@@ -295,6 +347,8 @@ const Ch = struct {
         format_len: usize = 0,
         code_buf: [16]u8 = undefined,
         code_len: ?usize = null,
+        exception_tag_buf: [16]u8 = undefined,
+        exception_tag_len: usize = 0,
         written_rows: ?u64 = null,
         body: std.ArrayList(u8) = .empty,
         body_bytes: usize = 0,
@@ -305,6 +359,10 @@ const Ch = struct {
 
         fn exceptionCode(r: *const Response) ?[]const u8 {
             return if (r.code_len) |n| r.code_buf[0..n] else null;
+        }
+
+        fn exceptionTag(r: *const Response) []const u8 {
+            return r.exception_tag_buf[0..r.exception_tag_len];
         }
 
         fn deinit(r: *Response, gpa: Allocator) void {
@@ -372,7 +430,9 @@ const Ch = struct {
         // results stop on the server instead of streaming everything.
         var target: std.ArrayList(u8) = .empty;
         defer target.deinit(gpa);
-        try target.appendSlice(gpa, "/?default_format=TabSeparatedWithNames&wait_end_of_query=1&query_id=");
+        try target.appendSlice(gpa, "/?default_format=TabSeparatedWithNames&wait_end_of_query=");
+        try target.appendSlice(gpa, if (builder != null and builder.?.stream != null) "0&query_id=" else "1&query_id=");
+        // shortcut: late ClickHouse errors can follow streamed rows; parse exception tags if recoverable partial output is needed.
         try target.appendSlice(gpa, query_id);
         // readonly=2 forbids writes but still lets zpeek set the row cap below.
         if (p.access == .read_only) try target.appendSlice(gpa, "&readonly=2");
@@ -422,6 +482,9 @@ const Ch = struct {
                 const n = @min(value.len, resp.code_buf.len);
                 @memcpy(resp.code_buf[0..n], value[0..n]);
                 resp.code_len = n;
+            } else if (std.ascii.eqlIgnoreCase(name, "x-clickhouse-exception-tag") and value.len == resp.exception_tag_buf.len) {
+                @memcpy(&resp.exception_tag_buf, value);
+                resp.exception_tag_len = value.len;
             } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
                 server_closes = std.ascii.findIgnoreCase(value, "close") != null;
             } else if (std.ascii.eqlIgnoreCase(name, "keep-alive")) {
@@ -430,7 +493,14 @@ const Ch = struct {
                 resp.written_rows = summaryNumber(value, "written_rows");
             }
         }
-        try readBody(gpa, r, &resp, builder, .{ .max_rows = max_rows, .max_bytes = max_bytes }, content_length, chunked);
+        readBody(gpa, r, &resp, builder, .{ .max_rows = max_rows, .max_bytes = max_bytes }, content_length, chunked) catch |err| {
+            if (err == error.StreamQueryFailed) {
+                if (builder) |b| try b.flushStream();
+                self.err.set(self.gpa, "ClickHouse query failed after streaming began; output may be partial", .{});
+                return error.QueryFailed;
+            }
+            return err;
+        };
         // A fully read, length-delimited response leaves the connection reusable.
         if (reuse and !server_closes and (chunked or content_length != null)) keep_alive_ms = server_timeout_ms;
         return resp;
@@ -589,6 +659,58 @@ test "complete TSV lines need no scratch allocation and retain owned values" {
     try std.testing.expectEqualStrings("value", builder.result.columns[1]);
     try std.testing.expectEqualStrings("日本\t語", builder.rows.items[0][1].?);
     try std.testing.expect(builder.rows.items[1][1] == null);
+}
+
+test "streamed ClickHouse exception tags stop before becoming table rows" {
+    const Collector = struct {
+        rows: usize = 0,
+        fn onBatch(ctx: ?*anyopaque, _: []const []const u8, rows: []const []const ?[]const u8) db.StreamError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rows += rows.len;
+        }
+    };
+
+    const a = std.testing.allocator;
+    const format = "TabSeparatedWithNames";
+    const tag = "0123456789abcdef";
+    var response: Ch.Response = .{ .status = 200, .exception_tag_len = tag.len };
+    @memcpy(response.format_buf[0..format.len], format);
+    response.format_len = format.len;
+    @memcpy(&response.exception_tag_buf, tag);
+    defer response.deinit(a);
+
+    var collector: Collector = .{};
+    var builder: db.ResultBuilder = .init(a);
+    builder.stream = .{ .ctx = &collector, .on_batch = Collector.onBatch };
+    defer builder.deinit();
+    var sink: BodySink = .{ .gpa = a, .response = &response, .builder = &builder, .opts = .{} };
+    defer sink.line.deinit(a);
+    try testing.expectError(error.StreamQueryFailed, sink.feed("id\n1\n\r\n__exception__\r\n0123456789abcdef\r\n"));
+    try testing.expectEqual(@as(usize, 1), collector.rows);
+}
+
+test "streamed raw ClickHouse output ignores trailing newlines" {
+    const Collector = struct {
+        rows: usize = 0,
+        fn onBatch(ctx: ?*anyopaque, _: []const []const u8, rows: []const []const ?[]const u8) db.StreamError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rows += rows.len;
+        }
+    };
+
+    const a = std.testing.allocator;
+    const format = "Raw";
+    var response: Ch.Response = .{ .status = 200 };
+    @memcpy(response.format_buf[0..format.len], format);
+    response.format_len = format.len;
+    defer response.deinit(a);
+    var collector: Collector = .{};
+    var builder: db.ResultBuilder = .init(a);
+    builder.stream = .{ .ctx = &collector, .on_batch = Collector.onBatch };
+    defer builder.deinit();
+    var reader: Io.Reader = .fixed("value\nkept\n");
+    try readBody(a, &reader, &response, &builder, .{}, "value\nkept\n".len, false);
+    try testing.expectEqual(@as(usize, 1), collector.rows);
 }
 
 test "discarded TSV rows need no scratch allocation after row or byte limits" {

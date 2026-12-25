@@ -23,6 +23,7 @@ const Sqlite = struct {
     fn query(ptr: *anyopaque, gpa: Allocator, sql: []const u8, opts: db.QueryOptions) db.QueryError!db.Result {
         const self: *Sqlite = @ptrCast(@alignCast(ptr));
         var builder: db.ResultBuilder = .init(gpa);
+        builder.stream = opts.stream;
         errdefer builder.deinit();
 
         if (std.mem.indexOfScalar(u8, sql, 0) != null) {
@@ -52,14 +53,17 @@ const Sqlite = struct {
             const s = stmt orelse continue; // comment-only input
             defer _ = c.sqlite3_finalize(s);
             ran_any = true;
-            try self.runStatement(s, &builder, opts);
+            self.runStatement(s, &builder, opts) catch |err| {
+                if (err != error.StreamStopped) try builder.flushStream();
+                return err;
+            };
         }
         if (!ran_any) builder.result.status = "OK";
-        return builder.finish();
+        return builder.finishQuery();
     }
 
     fn runStatement(self: *Sqlite, s: *c.sqlite3_stmt, b: *db.ResultBuilder, opts: db.QueryOptions) db.QueryError!void {
-        b.resetResult();
+        try b.resetResult();
         const a = b.allocator();
         var types: std.ArrayList(db.SqliteType) = .empty;
         const ncols: usize = @intCast(c.sqlite3_column_count(s));
@@ -113,8 +117,9 @@ const Sqlite = struct {
 
         if (ncols > 0) {
             b.result.affected_rows = if (dml) @intCast(c.sqlite3_changes64(self.handle)) else null;
+            const n = b.totalRows();
             b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{
-                b.rows.items.len, if (b.result.truncated) "+" else "", plural(b.rows.items.len),
+                n, if (b.result.truncated) "+" else "", plural(n),
             });
         } else {
             const verb = try std.ascii.allocUpperString(a, word);
@@ -572,4 +577,67 @@ test "embedded NUL rejects the whole SQLite batch" {
     var result = try conn.query(a, "select count(*) from sqlite_schema where name='t'");
     defer result.deinit();
     try std.testing.expectEqualStrings("0", result.rows[0][0].?);
+}
+
+test "streamQuery delivers first row immediately with bounded allocations and clean abort" {
+    const gpa = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(gpa);
+    const conn = try connect(gpa, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    defer conn.close();
+
+    const Collector = struct {
+        headers: usize = 0,
+        batches: usize = 0,
+        rows: usize = 0,
+        first_value: i64 = 0,
+        bad_column: bool = false,
+        stop_after: usize = std.math.maxInt(usize),
+
+        fn onBatch(ctx: ?*anyopaque, columns: []const []const u8, rows: []const []const ?[]const u8) db.StreamError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (rows.len == 0) {
+                self.headers += 1;
+                self.bad_column = self.bad_column or !std.mem.eql(u8, columns[0], "n");
+                return;
+            }
+            self.batches += 1;
+            for (rows) |row| {
+                if (self.rows == 0) self.first_value = std.fmt.parseInt(i64, row[0].?, 10) catch -1;
+                self.rows += 1;
+            }
+            if (self.rows >= self.stop_after) return error.StreamStopped;
+        }
+    };
+
+    const sql = "with recursive n(x) as (select 1 union all select x + 1 from n where x < 10000) select x as n from n";
+    for ([_]usize{ 1_000, 10_000 }) |limit| {
+        var counted = std.testing.FailingAllocator.init(gpa, .{});
+        var col: Collector = .{};
+        var res = try conn.queryOpts(counted.allocator(), sql, .{ .max_rows = limit, .max_bytes = std.math.maxInt(usize), .stream = .{
+            .ctx = &col,
+            .on_batch = Collector.onBatch,
+            .batch_rows = 128,
+        } });
+        defer res.deinit();
+        try std.testing.expect(!col.bad_column);
+        try std.testing.expectEqual(@as(usize, 1), col.headers);
+        try std.testing.expect(col.batches >= 2);
+        try std.testing.expectEqual(limit, col.rows);
+        if (limit == 1_000) try std.testing.expectEqual(@as(i64, 1), col.first_value);
+        try std.testing.expect(counted.allocations < 64);
+    }
+
+    // Early abort propagates StreamStopped without leaks and keeps SQLite usable.
+    var stopper: Collector = .{ .stop_after = 300 };
+    try std.testing.expectError(error.StreamStopped, conn.streamQuery(gpa, sql, .{
+        .ctx = &stopper,
+        .on_batch = Collector.onBatch,
+        .batch_rows = 64,
+    }));
+    try std.testing.expect(stopper.rows >= 300 and stopper.rows < 400);
+
+    var after = try conn.query(gpa, "select 42");
+    defer after.deinit();
+    try std.testing.expectEqualStrings("42", after.rows[0][0].?);
 }

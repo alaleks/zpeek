@@ -284,6 +284,10 @@ const My = struct {
         return self.runQuery(gpa, sql, opts) catch |err| switch (err) {
             error.QueryFailed => return error.QueryFailed,
             error.Canceled => return error.Canceled,
+            error.StreamStopped => {
+                self.broken = true;
+                return error.StreamStopped;
+            },
             else => {
                 self.broken = true;
                 if (err == error.OutOfMemory) {
@@ -298,12 +302,13 @@ const My = struct {
         };
     }
 
-    fn runQuery(self: *My, gpa: Allocator, sql: []const u8, opts: db.QueryOptions) (Error || error{ QueryFailed, Canceled })!db.Result {
+    fn runQuery(self: *My, gpa: Allocator, sql: []const u8, opts: db.QueryOptions) (Error || error{ QueryFailed, Canceled, StreamStopped })!db.Result {
         self.seq = 0;
         try writePacketParts(self.t.writer(), &self.seq, &.{ &.{0x03}, sql }); // COM_QUERY
         try self.t.flush();
 
         var b: db.ResultBuilder = .init(gpa);
+        b.stream = opts.stream;
         errdefer b.deinit();
         const a = b.allocator();
         var failure: ?error{ QueryFailed, Canceled } = null;
@@ -341,7 +346,7 @@ const My = struct {
                 else => {
                     var r: Io.Reader = .fixed(first);
                     const ncols: usize = @intCast(try readLenenc(&r));
-                    b.resetResult();
+                    try b.resetResult();
                     const names = try a.alloc([]const u8, ncols);
                     for (names) |*name| {
                         const def = try self.readPacket();
@@ -383,14 +388,17 @@ const My = struct {
                         }
                         try b.commitRow(row);
                     }
-                    const n = b.rows.items.len;
+                    const n = b.totalRows();
                     b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ n, if (b.result.truncated) "+" else "", if (n == 1) "" else "s" });
                 },
             }
             if (!more or failure != null) break;
         }
-        if (failure) |f| return f;
-        return b.finish();
+        if (failure) |f| {
+            try b.flushStream();
+            return f;
+        }
+        return b.finishQuery();
     }
 
     /// Without CLIENT_DEPRECATE_EOF an EOF packet follows column definitions.

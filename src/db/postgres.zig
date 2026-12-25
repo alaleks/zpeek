@@ -238,6 +238,10 @@ const Pg = struct {
         return self.runQuery(gpa, sql, opts) catch |err| switch (err) {
             error.QueryFailed => return error.QueryFailed,
             error.Canceled => return error.Canceled,
+            error.StreamStopped => {
+                self.broken = true;
+                return error.StreamStopped;
+            },
             else => {
                 self.broken = true;
                 if (err == error.OutOfMemory) {
@@ -252,10 +256,11 @@ const Pg = struct {
         };
     }
 
-    fn runQuery(self: *Pg, gpa: Allocator, sql: []const u8, opts: db.QueryOptions) (Error || error{ QueryFailed, Canceled })!db.Result {
+    fn runQuery(self: *Pg, gpa: Allocator, sql: []const u8, opts: db.QueryOptions) (Error || error{ QueryFailed, Canceled, StreamStopped })!db.Result {
         try self.sendMessage('Q', &.{ sql, "\x00" });
 
         var b: db.ResultBuilder = .init(gpa);
+        b.stream = opts.stream;
         errdefer b.deinit();
         const a = b.allocator();
         var failed = false;
@@ -269,7 +274,7 @@ const Pg = struct {
                 'T' => {
                     var r: Io.Reader = .fixed(m);
                     const n = try r.takeInt(u16, .big);
-                    b.resetResult();
+                    try b.resetResult();
                     const names = try a.alloc([]const u8, n);
                     const booleans = try a.alloc(bool, n);
                     for (names, booleans) |*name, *is_boolean| {
@@ -309,7 +314,7 @@ const Pg = struct {
                         if (is_dml) b.result.affected_rows = std.fmt.parseInt(u64, tag[sp + 1 ..], 10) catch null;
                     }
                     if (b.result.columns.len > 0) {
-                        const rows = b.rows.items.len;
+                        const rows = b.totalRows();
                         b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ rows, if (b.result.truncated) "+" else "", if (rows == 1) "" else "s" });
                     }
                 },
@@ -326,7 +331,7 @@ const Pg = struct {
                         self.err.set(self.gpa, "COPY TO STDOUT binary format is not supported", .{});
                         failed = true;
                     } else {
-                        b.resetResult();
+                        try b.resetResult();
                         const names = try a.alloc([]const u8, 1);
                         names[0] = "COPY";
                         try b.setColumns(names);
@@ -352,9 +357,15 @@ const Pg = struct {
                 else => return error.ProtocolError,
             }
         }
-        if (canceled) return error.Canceled;
-        if (failed) return error.QueryFailed;
-        return b.finish();
+        if (canceled) {
+            try b.flushStream();
+            return error.Canceled;
+        }
+        if (failed) {
+            try b.flushStream();
+            return error.QueryFailed;
+        }
+        return b.finishQuery();
     }
 
     fn cancel(ptr: *anyopaque) void {

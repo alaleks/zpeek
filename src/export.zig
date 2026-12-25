@@ -1,6 +1,7 @@
 //! Streaming export of retained results; values keep the driver's text representation.
 const std = @import("std");
 const db = @import("db/db.zig");
+const render = @import("render.zig");
 
 pub const Format = enum { csv, json };
 pub const Selection = struct {
@@ -88,6 +89,177 @@ fn csvString(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
 }
 
+pub const StreamFormat = enum { csv, json, table };
+
+/// Formats streaming batches directly to a writer with constant row memory.
+/// Pass as `StreamOptions` via `formatter.streamOptions()`. Call `finish` after a
+/// successful query to close JSON arrays or the table border. If `onBatch` stops a
+/// query with `error.StreamStopped`, check `write_err` for the underlying cause.
+pub const StreamFormatter = struct {
+    w: *std.Io.Writer,
+    format: StreamFormat,
+    arena: std.heap.ArenaAllocator,
+    columns: []const []const u8 = &.{},
+    widths: []usize = &.{},
+    rows_in_result: usize = 0,
+    total_rows: usize = 0,
+    open_result: bool = false,
+    write_err: ?anyerror = null,
+
+    const table_col_max = 40;
+
+    pub fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, format: StreamFormat) StreamFormatter {
+        return .{ .w = w, .format = format, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *StreamFormatter) void {
+        self.arena.deinit();
+    }
+
+    pub fn streamOptions(self: *StreamFormatter) db.StreamOptions {
+        return .{ .ctx = self, .on_batch = onBatch };
+    }
+
+    fn onBatch(ctx: ?*anyopaque, columns: []const []const u8, rows: []const []const ?[]const u8) db.StreamError!void {
+        const self: *StreamFormatter = @ptrCast(@alignCast(ctx orelse return error.StreamStopped));
+        self.run(columns, rows) catch |err| {
+            if (self.write_err == null) self.write_err = err;
+            return error.StreamStopped;
+        };
+    }
+
+    fn run(self: *StreamFormatter, columns: []const []const u8, rows: []const []const ?[]const u8) !void {
+        if (rows.len == 0) {
+            if (columns.len == 0) return;
+            try self.startResult(columns);
+        } else {
+            if (!self.open_result) try self.startResult(columns);
+            for (rows) |row| {
+                if (row.len < self.columns.len) return error.InvalidRow;
+                switch (self.format) {
+                    .csv => {
+                        for (0..self.columns.len) |j| {
+                            if (j > 0) try self.w.writeByte(',');
+                            if (row[j]) |value| try csvString(self.w, value);
+                        }
+                        try self.w.writeAll("\r\n");
+                    },
+                    .json => {
+                        try self.w.writeAll(if (self.rows_in_result == 0) "\n  {" else ",\n  {");
+                        for (0..self.columns.len) |j| {
+                            if (j > 0) try self.w.writeAll(", ");
+                            try std.json.Stringify.value(self.columns[j], .{}, self.w);
+                            try self.w.writeAll(": ");
+                            try std.json.Stringify.value(row[j], .{}, self.w);
+                        }
+                        try self.w.writeByte('}');
+                    },
+                    .table => {
+                        try self.w.writeAll("│");
+                        var scratch_buf: [preview_scratch]u8 = undefined;
+                        var fixed: std.heap.FixedBufferAllocator = .init(&scratch_buf);
+                        for (0..self.columns.len) |j| {
+                            const width = self.widths[j];
+                            const m = try render.previewMeasured(fixed.allocator(), row[j] orelse render.null_text, width);
+                            fixed.reset();
+                            try self.w.writeByte(' ');
+                            try self.w.writeAll(m.text);
+                            try writeSpaces(self.w, width -| m.width + 1);
+                            try self.w.writeAll("│");
+                        }
+                        try self.w.writeByte('\n');
+                    },
+                }
+                self.rows_in_result += 1;
+            }
+            self.total_rows += rows.len;
+        }
+        try self.w.flush();
+    }
+
+    fn startResult(self: *StreamFormatter, columns: []const []const u8) !void {
+        try self.closeResult();
+        self.columns = columns;
+        self.rows_in_result = 0;
+        switch (self.format) {
+            .csv => {
+                for (columns, 0..) |name, j| {
+                    if (j > 0) try self.w.writeByte(',');
+                    try csvString(self.w, name);
+                }
+                try self.w.writeAll("\r\n");
+            },
+            .json => {
+                for (columns, 0..) |name, i| {
+                    for (columns[0..i]) |prev| {
+                        if (std.mem.eql(u8, name, prev)) return error.DuplicateColumns;
+                    }
+                }
+                try self.w.writeByte('[');
+            },
+            .table => {
+                _ = self.arena.reset(.{ .retain_with_limit = 16 * 1024 });
+                const a = self.arena.allocator();
+                self.widths = try a.alloc(usize, columns.len);
+                for (columns, 0..) |name, j| {
+                    const line = try render.singleLine(a, name);
+                    self.widths[j] = @max(4, @min(render.displayWidth(line), table_col_max));
+                }
+                try self.tableRule("┌", "┬", "┐");
+                try self.w.writeAll("│");
+                for (columns, self.widths) |name, width| {
+                    const line = try render.singleLine(a, name);
+                    const fit = render.fitWidth(line, width);
+                    try self.w.writeByte(' ');
+                    try self.w.writeAll(fit.text);
+                    try writeSpaces(self.w, width - fit.width + 1);
+                    try self.w.writeAll("│");
+                }
+                try self.w.writeByte('\n');
+                try self.tableRule("├", "┼", "┤");
+            },
+        }
+        self.open_result = true;
+    }
+
+    fn closeResult(self: *StreamFormatter) !void {
+        if (!self.open_result) return;
+        switch (self.format) {
+            .csv => {},
+            .json => try self.w.writeAll(if (self.rows_in_result == 0) "]\n" else "\n]\n"),
+            .table => try self.tableRule("└", "┴", "┘"),
+        }
+        self.open_result = false;
+    }
+
+    pub fn finish(self: *StreamFormatter) !void {
+        try self.closeResult();
+        try self.w.flush();
+    }
+
+    fn tableRule(self: *StreamFormatter, left: []const u8, mid: []const u8, right: []const u8) !void {
+        try self.w.writeAll(left);
+        for (self.widths, 0..) |width, i| {
+            if (i > 0) try self.w.writeAll(mid);
+            for (0..width + 2) |_| try self.w.writeAll("─");
+        }
+        try self.w.writeAll(right);
+        try self.w.writeByte('\n');
+    }
+
+    const preview_scratch = 4096 + "…".len;
+
+    fn writeSpaces(w: *std.Io.Writer, n: usize) std.Io.Writer.Error!void {
+        const spaces = "                                                                ";
+        var rem = n;
+        while (rem > 0) {
+            const chunk = @min(rem, spaces.len);
+            try w.writeAll(spaces[0..chunk]);
+            rem -= chunk;
+        }
+    }
+};
+
 pub fn save(io: std.Io, path: []const u8, result: db.Result, format: Format, selection: Selection) !void {
     var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
         .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
@@ -98,6 +270,71 @@ pub fn save(io: std.Io, path: []const u8, result: db.Result, format: Format, sel
     try write(&writer.interface, result, format, selection);
     try writer.interface.flush();
     try file.link(io);
+}
+
+test "streaming formatter matches buffered CSV/JSON and handles zero rows and errors" {
+    const gpa = std.testing.allocator;
+    var result: db.Result = .{
+        .arena = .init(gpa),
+        .columns = &.{ "name", "note" },
+        .rows = &.{ &.{ "Ada, \"A\"", "a\nb" }, &.{ "日本", null }, &.{ "", "" } },
+    };
+    defer result.deinit();
+
+    inline for ([_]Format{ .csv, .json }) |fmt| {
+        const sf: StreamFormat = if (fmt == .csv) .csv else .json;
+        var expected_buf: [1024]u8 = undefined;
+        var ew: std.Io.Writer = .fixed(&expected_buf);
+        try write(&ew, result, fmt, .{});
+
+        var actual_buf: [1024]u8 = undefined;
+        var aw: std.Io.Writer = .fixed(&actual_buf);
+        var f = StreamFormatter.init(gpa, &aw, sf);
+        defer f.deinit();
+        const sopts = f.streamOptions();
+        try sopts.on_batch(sopts.ctx, result.columns, &.{});
+        try sopts.on_batch(sopts.ctx, result.columns, result.rows[0..1]);
+        try sopts.on_batch(sopts.ctx, result.columns, result.rows[1..]);
+        try f.finish();
+        try std.testing.expectEqualStrings(ew.buffered(), aw.buffered());
+        try std.testing.expectEqual(@as(usize, 3), f.total_rows);
+    }
+
+    // Empty result: header and closing bracket only.
+    var empty_buf: [128]u8 = undefined;
+    var empty_w: std.Io.Writer = .fixed(&empty_buf);
+    {
+        var f = StreamFormatter.init(gpa, &empty_w, .json);
+        defer f.deinit();
+        const sopts = f.streamOptions();
+        try sopts.on_batch(sopts.ctx, &.{"id"}, &.{});
+        try f.finish();
+    }
+    try std.testing.expectEqualStrings("[]\n", empty_w.buffered());
+
+    // Duplicate JSON column names stop the stream and record the real error.
+    var dup_buf: [128]u8 = undefined;
+    var dup_w: std.Io.Writer = .fixed(&dup_buf);
+    var dup_f = StreamFormatter.init(gpa, &dup_w, .json);
+    defer dup_f.deinit();
+    const dup_opts = dup_f.streamOptions();
+    try std.testing.expectError(error.StreamStopped, dup_opts.on_batch(dup_opts.ctx, &.{ "x", "x" }, &.{}));
+    try std.testing.expect(dup_f.write_err.? == error.DuplicateColumns);
+
+    // Table format streams fixed-width rows without buffering the result.
+    var table_buf: [512]u8 = undefined;
+    var tw: std.Io.Writer = .fixed(&table_buf);
+    {
+        var f = StreamFormatter.init(gpa, &tw, .table);
+        defer f.deinit();
+        const sopts = f.streamOptions();
+        try sopts.on_batch(sopts.ctx, &.{ "id", "name" }, &.{});
+        try sopts.on_batch(sopts.ctx, &.{ "id", "name" }, &.{&.{ "1", "abc" }});
+        try f.finish();
+    }
+    try std.testing.expect(std.mem.startsWith(u8, tw.buffered(), "┌"));
+    try std.testing.expect(std.mem.indexOf(u8, tw.buffered(), "abc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tw.buffered(), "└") != null);
 }
 
 test "CSV and JSON preserve nulls, quotes, Unicode and selected row order" {

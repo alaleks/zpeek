@@ -32,6 +32,7 @@ const usage =
     \\Options:
     \\  -e, --execute SQL   run SQL, print the result and exit
     \\      --format FORMAT table (default), csv or json; requires --execute
+    \\      --stream        stream rows to stdout as they arrive (constant memory); requires -e
     \\      --allow-dangerous  confirm DROP/TRUNCATE/UPDATE/DELETE in full mode
     \\  -c, --config PATH   use this config file
     \\      --driver NAME   postgres | mysql | mariadb | sqlite | clickhouse
@@ -62,6 +63,7 @@ const Cli = struct {
     execute: ?[]const u8 = null,
     output_format: ?[]const u8 = null,
     allow_dangerous: bool = false,
+    stream: bool = false,
     config_path: ?[]const u8 = null,
     list: bool = false,
     init_config: bool = false,
@@ -84,6 +86,8 @@ fn parseArgs(args: []const [:0]const u8, stderr: *Io.Writer) !Cli {
             cli.init_config = true;
         } else if (std.mem.eql(u8, arg, "--allow-dangerous")) {
             cli.allow_dangerous = true;
+        } else if (std.mem.eql(u8, arg, "--stream")) {
+            cli.stream = true;
         } else if (valueOption(&cli, arg)) |field| {
             i += 1;
             if (i >= args.len) {
@@ -251,9 +255,16 @@ pub fn main(init: std.process.Init) !u8 {
             try stderr.writeAll("zpeek: --format must be table, csv or json\n");
             return 2;
         };
-        const code = try executeOnce(gpa, io, e, sql, stdout, stderr, format, cli.allow_dangerous);
+        const code = if (cli.stream)
+            try executeStream(gpa, io, e, sql, stdout, stderr, format, cli.allow_dangerous)
+        else
+            try executeOnce(gpa, io, e, sql, stdout, stderr, format, cli.allow_dangerous);
         try stdout.flush();
         return code;
+    }
+    if (cli.stream) {
+        try stderr.writeAll("zpeek: --stream requires --execute\n");
+        return 2;
     }
     if (cli.output_format != null or cli.allow_dangerous) {
         try stderr.writeAll("zpeek: --format and --allow-dangerous require --execute\n");
@@ -283,29 +294,7 @@ fn executeOnce(gpa: Allocator, io: Io, entry: config.Entry, sql: []const u8, std
     };
     defer conn.close();
 
-    const dialect: @import("sql/lexer.zig").Dialect = switch (conn.kind) {
-        .postgres => .postgres,
-        .mysql => .mysql,
-        .sqlite => .sqlite,
-        // Backslash escapes in strings, like MySQL.
-        .clickhouse => .mysql,
-    };
-    if (entry.params.access.violation(sql, dialect)) |word| {
-        if (entry.params.access == .read_only) {
-            try stderr.print("zpeek: " ++ App.read_only_message ++ "\n", .{word});
-        } else {
-            try stderr.print("zpeek: " ++ App.read_delete_message ++ "\n", .{word});
-        }
-        return 1;
-    }
-    if (@import("sql/lexer.zig").hasDeleteWithoutWhere(sql, dialect)) {
-        try stderr.print("zpeek: {s}\n", .{App.delete_without_where_message});
-        return 1;
-    }
-    if (entry.params.access == .full and !allow_dangerous) if (@import("sql/lexer.zig").dangerousStatement(sql, dialect)) |word| {
-        try stderr.print("zpeek: '{s}' requires confirmation; review the SQL and rerun with --allow-dangerous\n", .{word});
-        return 1;
-    };
+    if (!try checkSqlAllowed(conn, entry, sql, allow_dangerous, stderr)) return 1;
 
     const started: Io.Timestamp = .now(io, .awake);
     var result = conn.query(gpa, sql) catch |e| switch (e) {
@@ -333,6 +322,91 @@ fn executeOnce(gpa: Allocator, io: Io, entry: config.Entry, sql: []const u8, std
             if (result.truncated) try stderr.writeAll("zpeek: exported result was truncated by the row/byte limit\n");
         },
     }
+    return 0;
+}
+
+fn checkSqlAllowed(conn: db.Connection, entry: config.Entry, sql: []const u8, allow_dangerous: bool, stderr: *Io.Writer) !bool {
+    const dialect: @import("sql/lexer.zig").Dialect = switch (conn.kind) {
+        .postgres => .postgres,
+        .mysql => .mysql,
+        .sqlite => .sqlite,
+        // Backslash escapes in strings, like MySQL.
+        .clickhouse => .mysql,
+    };
+    if (entry.params.access.violation(sql, dialect)) |word| {
+        if (entry.params.access == .read_only) {
+            try stderr.print("zpeek: " ++ App.read_only_message ++ "\n", .{word});
+        } else {
+            try stderr.print("zpeek: " ++ App.read_delete_message ++ "\n", .{word});
+        }
+        return false;
+    }
+    if (@import("sql/lexer.zig").hasDeleteWithoutWhere(sql, dialect)) {
+        try stderr.print("zpeek: {s}\n", .{App.delete_without_where_message});
+        return false;
+    }
+    if (entry.params.access == .full and !allow_dangerous) if (@import("sql/lexer.zig").dangerousStatement(sql, dialect)) |word| {
+        try stderr.print("zpeek: '{s}' requires confirmation; review the SQL and rerun with --allow-dangerous\n", .{word});
+        return false;
+    };
+    return true;
+}
+
+fn executeStream(gpa: Allocator, io: Io, entry: config.Entry, sql: []const u8, stdout: *Io.Writer, stderr: *Io.Writer, format: OutputFormat, allow_dangerous: bool) !u8 {
+    return runStream(gpa, io, entry, sql, stdout, stderr, format, allow_dangerous);
+}
+
+fn runStream(gpa: Allocator, io: Io, entry: config.Entry, sql: []const u8, stdout: *Io.Writer, stderr: *Io.Writer, format: OutputFormat, allow_dangerous: bool) !u8 {
+    var err: db.ErrorText = .{};
+    defer err.deinit(gpa);
+    const conn = db.connect(gpa, io, entry.params, &err) catch |e| switch (e) {
+        error.ConnectFailed => {
+            try stderr.print("zpeek: {s}\n", .{err.slice()});
+            return 1;
+        },
+        else => |x| return x,
+    };
+    defer conn.close();
+
+    if (!try checkSqlAllowed(conn, entry, sql, allow_dangerous, stderr)) return 1;
+
+    const sformat: exporter.StreamFormat = switch (format) {
+        .table => .table,
+        .csv => .csv,
+        .json => .json,
+    };
+    var formatter = exporter.StreamFormatter.init(gpa, stdout, sformat);
+    defer formatter.deinit();
+
+    const started: Io.Timestamp = .now(io, .awake);
+    var result = conn.streamQuery(gpa, sql, formatter.streamOptions()) catch |e| switch (e) {
+        error.StreamStopped => {
+            if (formatter.write_err) |werr| {
+                if (werr == error.BrokenPipe) return 0;
+                try stderr.print("zpeek: cannot stream: {t}; JSON columns need unique names\n", .{werr});
+                return 1;
+            }
+            try stderr.writeAll("zpeek: stream stopped\n");
+            return 1;
+        },
+        error.AccessDenied => {
+            try stderr.writeAll("zpeek: connection access policy blocked this statement; nothing was run\n");
+            return 1;
+        },
+        error.QueryFailed, error.ConnectionLost, error.Canceled => {
+            try stderr.print("{s}\n", .{conn.lastError()});
+            return 1;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer result.deinit();
+    formatter.finish() catch |write_err| {
+        if (write_err == error.BrokenPipe) return 0;
+        return write_err;
+    };
+    result.elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
+    try render.writeStatus(stderr, result, result.elapsed_ms);
+    try stderr.writeByte('\n');
     return 0;
 }
 
@@ -449,4 +523,42 @@ test "unknown driver rejects saved and new connections" {
     defer arena.deinit();
     const updated = (try applyFields(arena.allocator(), .{ .database = "other.db" }, saved, &stderr)).?;
     try std.testing.expectEqual(saved.color, updated.color);
+}
+
+test "stream flag and CLI streaming output work without buffering rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var args_err_buf: [128]u8 = undefined;
+    var args_err: Io.Writer = .fixed(&args_err_buf);
+    const argv = [_][:0]const u8{ "zpeek", "--stream", "--format", "csv", "-e", "select 1" };
+    const parsed = try parseArgs(&argv, &args_err);
+    try std.testing.expect(parsed.stream);
+    try std.testing.expectEqualStrings("csv", parsed.output_format.?);
+
+    const entry: config.Entry = .{ .name = "mem", .params = .{ .kind = .sqlite, .database = ":memory:" } };
+    const sql = "select 1 as id, 'a\"b' as v union all select 2, null order by 1";
+
+    var csv_out: [512]u8 = undefined;
+    var csv_err: [512]u8 = undefined;
+    var csv_w: Io.Writer = .fixed(&csv_out);
+    var csv_ew: Io.Writer = .fixed(&csv_err);
+    try std.testing.expectEqual(@as(u8, 0), try executeStream(a, io, entry, sql, &csv_w, &csv_ew, .csv, false));
+    try std.testing.expectEqualStrings("\"id\",\"v\"\r\n\"1\",\"a\"\"b\"\r\n\"2\",\r\n", csv_w.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, csv_ew.buffered(), "2 rows") != null);
+
+    var json_out: [512]u8 = undefined;
+    var json_err: [512]u8 = undefined;
+    var json_w: Io.Writer = .fixed(&json_out);
+    var json_ew: Io.Writer = .fixed(&json_err);
+    try std.testing.expectEqual(@as(u8, 0), try executeStream(a, io, entry, sql, &json_w, &json_ew, .json, false));
+    try std.testing.expectEqualStrings("[\n  {\"id\": \"1\", \"v\": \"a\\\"b\"},\n  {\"id\": \"2\", \"v\": null}\n]\n", json_w.buffered());
+
+    var table_out: [512]u8 = undefined;
+    var table_err: [512]u8 = undefined;
+    var table_w: Io.Writer = .fixed(&table_out);
+    var table_ew: Io.Writer = .fixed(&table_err);
+    try std.testing.expectEqual(@as(u8, 0), try executeStream(a, io, entry, sql, &table_w, &table_ew, .table, false));
+    try std.testing.expect(std.mem.startsWith(u8, table_w.buffered(), "┌"));
+    try std.testing.expect(std.mem.indexOf(u8, table_w.buffered(), "a\"b") != null);
+    try std.testing.expect(std.mem.endsWith(u8, table_w.buffered(), "┘\n"));
 }

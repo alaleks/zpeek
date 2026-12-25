@@ -86,6 +86,8 @@ Run a query from a shell script and export CSV:
 
 ```sh
 zpeek prod -e 'select id, email from users limit 100' --format csv > users.csv
+# Or stream large results directly with constant memory and immediate first rows:
+zpeek prod -e 'select id, email from users' --format csv --stream > users.csv
 ```
 
 ### First 30 seconds
@@ -125,6 +127,10 @@ See the complete [usage guide](docs/usage.md) for commands, keybindings, browsin
 ## Design goals
 
 zpeek was built for a simple workflow: inspect a table, follow a relationship, run a query, and return to the code editor without switching to a heavy GUI. Connections and saved SQL stay in plain files, so the tool works well on a laptop, a server, or an SSH session.
+
+## Planned
+
+- [ ] **Progressive results in the interactive SQL Editor.** It currently waits for a result of up to 10,000 rows and computes column widths from the data before displaying the table. Stream rows into the TUI as they arrive, with a bounded in-memory scroll window or a temporary spool so large results remain navigable without retaining everything in memory.
 
 ## Contributing
 
