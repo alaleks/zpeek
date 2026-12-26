@@ -130,7 +130,7 @@ zpeek was built for a simple workflow: inspect a table, follow a relationship, r
 
 ## Planned
 
-- [ ] **Progressive results in the interactive SQL Editor.** It currently waits for a result of up to 10,000 rows and computes column widths from the data before displaying the table. Stream rows into the TUI as they arrive, with a bounded in-memory scroll window or a temporary spool so large results remain navigable without retaining everything in memory.
+- [x] **Progressive results in the interactive SQL Editor.** Stream rows into the TUI as they arrive, with a bounded in-memory window and temporary spill file so large results remain navigable (`ctrl+o`) and exportable without retaining everything in memory.
 
 ## Contributing
 

@@ -13,6 +13,7 @@ const render = @import("../render.zig");
 const theme = @import("theme.zig");
 const Editor = @import("Editor.zig");
 const Transcript = @import("Transcript.zig");
+const Spool = @import("Spool.zig");
 const complete = @import("complete.zig");
 const lexer = @import("../sql/lexer.zig");
 const Kind = @import("../conninfo.zig").Kind;
@@ -20,6 +21,9 @@ const Kind = @import("../conninfo.zig").Kind;
 const TableView = @This();
 
 pub const BadgeColor = config.Color;
+
+/// Rows copied from a spooled result into the grid at a time.
+pub const spool_page_rows = 1000;
 
 const ForeignKey = struct {
     id: []const u8,
@@ -82,6 +86,12 @@ pending_browse_rollback: ?BrowseRollback = null,
 /// Connection badge for a result opened outside browse mode.
 result_database: []const u8 = "",
 result_database_color: ?BadgeColor = null,
+
+/// Streamed result behind the grid: `result` then holds one page of it, starting at `spool_offset`.
+spool: ?*Spool = null,
+spool_offset: u64 = 0,
+/// Previous offsets pushed only when `nextPage` advances from a non-aligned page (while streaming).
+spool_history: std.ArrayList(u64) = .empty,
 
 /// Row indices into `result.rows` after local filter/sort.
 view: std.ArrayList(usize) = .empty,
@@ -186,7 +196,19 @@ pub fn init(gpa: Allocator, result: *db.Result, owns_result: bool, title: []cons
     return tv;
 }
 
+/// Opens the first page of a spooled result. Takes its own reference to `spool`.
+pub fn initSpool(gpa: Allocator, spool: *Spool, title: []const u8, database: []const u8, database_color: ?BadgeColor) (Spool.ReadError || Allocator.Error)!*TableView {
+    const result = try gpa.create(db.Result);
+    errdefer gpa.destroy(result);
+    result.* = try spool.readResult(gpa, 0, spool_page_rows, null);
+    errdefer result.deinit();
+    const tv = try init(gpa, result, true, title, null, database, database_color);
+    tv.spool = spool.retain();
+    return tv;
+}
+
 pub fn deinit(tv: *TableView) void {
+    if (tv.spool) |spool| spool.release();
     tv.clearBrowseRollback();
     if (tv.owns_result) {
         tv.result.deinit();
@@ -202,6 +224,7 @@ pub fn deinit(tv: *TableView) void {
     tv.gpa.free(tv.result_database);
     tv.view.deinit(tv.gpa);
     tv.sorted_indices.deinit(tv.gpa);
+    tv.spool_history.deinit(tv.gpa);
     tv.widths.deinit(tv.gpa);
     tv.hidden.deinit(tv.gpa);
     tv.visible.deinit(tv.gpa);
@@ -273,6 +296,17 @@ pub fn setResult(tv: *TableView, result: *db.Result) Allocator.Error!void {
     tv.owns_result = true;
     tv.row = 0;
     tv.top = 0;
+    errdefer {
+        tv.view.clearRetainingCapacity();
+        tv.sorted_indices.clearRetainingCapacity();
+        tv.widths.clearRetainingCapacity();
+        tv.visible.clearRetainingCapacity();
+        tv.hidden.clearRetainingCapacity();
+        tv.row = 0;
+        tv.top = 0;
+        tv.col = 0;
+        tv.left = 0;
+    }
     // A page reload keeps the same columns, so hidden columns stay hidden;
     // computeWidths() resets them only if the column count changed.
     try tv.computeWidths();
@@ -646,7 +680,7 @@ pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     if (key.matchesAny(&.{ vaxis.Key.down, 'j' }, .{})) {
         if (tv.row + 1 < nrows) tv.row += 1 else return tv.nextPage();
     } else if (key.matchesAny(&.{ vaxis.Key.up, 'k' }, .{})) {
-        if (tv.row > 0) tv.row -= 1;
+        if (tv.row > 0) tv.row -= 1 else if (tv.spool != null) return tv.prevPage(true);
     } else if (key.matchesAny(&.{ vaxis.Key.right, 'l', vaxis.Key.tab }, .{})) {
         if (tv.col + 1 < ncols) tv.col += 1;
     } else if (key.matchesAny(&.{ vaxis.Key.left, 'h' }, .{}) or key.matches(vaxis.Key.tab, .{ .shift = true })) {
@@ -695,8 +729,9 @@ pub fn handleKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     } else if (key.matches('n', .{}) or key.matches(']', .{})) {
         return tv.nextPage();
     } else if (key.matches('p', .{}) or key.matches('[', .{})) {
-        return tv.prevPage();
+        return tv.prevPage(false);
     } else if (key.matches('r', .{}) or key.matches(vaxis.Key.f5, .{})) {
+        if (tv.spool != null) return tv.loadSpoolPage(tv.spool_offset, false);
         if (tv.browse) |*b| {
             if (tv.pending_browse_rollback == null) tv.pending_browse_rollback = .{ .offset = b.offset, .total = b.total };
             b.total = null;
@@ -1383,6 +1418,159 @@ test "browse follows a composite foreign key and handles null values" {
     try std.testing.expectEqualStrings("foreign key is NULL", null_action.notice);
 }
 
+fn spoolWithRows(gpa: Allocator, dir: ?std.Io.Dir, rows: usize) !*Spool {
+    const spool = try Spool.create(gpa, std.testing.io, .{ .spill_dir = dir, .memory_bytes = 8 * 1024, .page_rows = 64 });
+    errdefer spool.release();
+    try spool.setColumns(&.{ "id", "label" });
+    var label: [24]u8 = undefined;
+    var id: [16]u8 = undefined;
+    for (0..rows) |i| {
+        const label_text = std.fmt.bufPrint(&label, "label {d}", .{i}) catch unreachable;
+        const id_text = std.fmt.bufPrint(&id, "{d}", .{i}) catch unreachable;
+        try spool.append(&.{&.{ id_text, if (i % 7 == 0) null else label_text }});
+    }
+    return spool;
+}
+
+fn footerText(a: Allocator, screen: *vaxis.Screen, row: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..screen.width) |x| {
+        const cell = screen.readCell(@intCast(x), row) orelse continue;
+        try out.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+    }
+    return out.items;
+}
+
+test "a spooled result pages through every row and follows rows that arrive later" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spool = try spoolWithRows(a, tmp.dir, 2500);
+    defer spool.release();
+    const tv = try TableView.initSpool(a, spool, "Result", "", null);
+    defer tv.deinit();
+    try std.testing.expectEqual(@as(u32, 2), spool.refs.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, spool_page_rows), tv.result.rows.len);
+    try std.testing.expectEqualStrings("0", tv.result.rows[0][0].?);
+    try std.testing.expect(tv.result.rows[0][1] == null);
+
+    // Walking past the end of a page loads the next one; the footer shows the global position.
+    tv.row = spool_page_rows - 1;
+    try std.testing.expect((try tv.handleKey(.{ .codepoint = vaxis.Key.down })) == .none);
+    try std.testing.expectEqual(@as(u64, spool_page_rows), tv.spool_offset);
+    try std.testing.expectEqualStrings("1000", tv.result.rows[0][0].?);
+    try std.testing.expectEqual(@as(usize, 0), tv.row);
+    _ = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(@as(usize, 500), tv.result.rows.len);
+    try std.testing.expectEqualStrings("2499", tv.result.rows[499][0].?);
+    const last = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expect(last == .notice);
+    try std.testing.expectEqualStrings("last page", last.notice);
+    try std.testing.expectEqual(@as(u64, 2000), tv.spool_offset);
+
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        var screen = try vaxis.Screen.init(a, .{ .cols = 120, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(a);
+        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 120, .height = 16, .screen = &screen };
+        try tv.draw(win);
+        const footer = try footerText(arena.allocator(), &screen, 14);
+        try std.testing.expect(std.mem.indexOf(u8, footer, "rows 2001–2500 of 2500") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try footerText(arena.allocator(), &screen, 15), "n/p page") != null);
+    }
+
+    // Up from the first row of a page goes back to the end of the previous one.
+    tv.row = 0;
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.up });
+    try std.testing.expectEqual(@as(u64, 1000), tv.spool_offset);
+    try std.testing.expectEqual(@as(usize, spool_page_rows - 1), tv.row);
+    _ = try tv.handleKey(.{ .codepoint = 'p' });
+    try std.testing.expectEqual(@as(u64, 0), tv.spool_offset);
+    const first = try tv.handleKey(.{ .codepoint = 'p' });
+    try std.testing.expectEqualStrings("first page", first.notice);
+    try std.testing.expect((try tv.handleKey(.{ .codepoint = vaxis.Key.up })) == .none);
+    try std.testing.expectEqual(@as(u64, 0), tv.spool_offset);
+
+    // Rows appended while the viewer is open show up after a refresh.
+    _ = try tv.handleKey(.{ .codepoint = 'G' });
+    tv.spool_offset = 2000;
+    try spool.append(&.{&.{ "2500", "late" }});
+    _ = try tv.handleKey(.{ .codepoint = 'r' });
+    try std.testing.expectEqual(@as(usize, 501), tv.result.rows.len);
+    try std.testing.expectEqualStrings("late", tv.result.rows[500][1].?);
+}
+
+test "non-aligned spool paging returns to the exact previous offset" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spool = try spoolWithRows(a, tmp.dir, 300);
+    defer spool.release();
+    const tv = try TableView.initSpool(a, spool, "Result", "", null);
+    defer tv.deinit();
+    try std.testing.expectEqual(@as(usize, 300), tv.result.rows.len);
+    var label: [24]u8 = undefined;
+    var id: [16]u8 = undefined;
+    for (300..1500) |i| {
+        const label_text = std.fmt.bufPrint(&label, "label {d}", .{i}) catch unreachable;
+        const id_text = std.fmt.bufPrint(&id, "{d}", .{i}) catch unreachable;
+        try spool.append(&.{&.{ id_text, label_text }});
+    }
+    _ = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(@as(u64, 300), tv.spool_offset);
+    try std.testing.expectEqual(@as(usize, 1000), tv.result.rows.len);
+    _ = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(@as(u64, 1300), tv.spool_offset);
+    _ = try tv.handleKey(.{ .codepoint = 'p' });
+    try std.testing.expectEqual(@as(u64, 300), tv.spool_offset);
+    _ = try tv.handleKey(.{ .codepoint = 'p' });
+    try std.testing.expectEqual(@as(u64, 0), tv.spool_offset);
+    try std.testing.expectEqual(@as(usize, 0), tv.spool_history.items.len);
+}
+
+test "a spooled grid filters and sorts only the page it shows" {
+    const a = std.testing.allocator;
+    const spool = try spoolWithRows(a, null, 30);
+    defer spool.release();
+    const tv = try TableView.initSpool(a, spool, "Result", "", null);
+    defer tv.deinit();
+    _ = try tv.handleKey(.{ .codepoint = '/' });
+    try tv.filter_editor.setText("label 1");
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(tv.view.items.len > 0 and tv.view.items.len < 30);
+    try std.testing.expectEqual(@as(usize, 30), tv.result.rows.len);
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        var screen = try vaxis.Screen.init(a, .{ .cols = 120, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(a);
+        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 120, .height = 12, .screen = &screen };
+        try tv.draw(win);
+        const footer = try footerText(arena.allocator(), &screen, 10);
+        try std.testing.expect(std.mem.indexOf(u8, footer, "matched)") != null);
+    }
+    _ = try tv.handleKey(.{ .codepoint = '/' });
+    try tv.filter_editor.setText("definitely-no-match");
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(usize, 0), tv.view.items.len);
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        var screen = try vaxis.Screen.init(a, .{ .cols = 120, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(a);
+        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 120, .height = 12, .screen = &screen };
+        try tv.draw(win);
+        const footer = try footerText(arena.allocator(), &screen, 10);
+        try std.testing.expect(std.mem.indexOf(u8, footer, "0/30 matched") != null);
+    }
+    _ = try tv.handleKey(.{ .codepoint = '/' });
+    try tv.filter_editor.setText("label 1");
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.enter });
+    const action = try tv.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expect(action == .copy);
+}
+
 fn drawConfirmDelete(tv: *TableView, a: Allocator, win: vaxis.Window, sql: []const u8) Allocator.Error!void {
     _ = tv;
     const w: u16 = @min(win.width -| 4, 90);
@@ -1476,7 +1664,40 @@ fn toggleSort(tv: *TableView) Allocator.Error!Action {
     return .none;
 }
 
-fn nextPage(tv: *TableView) Action {
+/// Replaces the grid with the spooled rows that start at `offset`. `to_end`
+/// puts the cursor on the last row of the new page.
+fn loadSpoolPage(tv: *TableView, offset: u64, to_end: bool) Allocator.Error!Action {
+    const spool = tv.spool orelse return .none;
+    var page = spool.readResult(tv.gpa, offset, spool_page_rows, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Corrupt, error.SpillRead => return .{ .notice = "cannot read the spooled rows" },
+    };
+    const owned = tv.gpa.create(db.Result) catch |err| {
+        page.deinit();
+        return err;
+    };
+    owned.* = page;
+    tv.setResult(owned) catch |err| {
+        // setResult swaps tv.result before rebuilding widths/view; keep offset in sync.
+        tv.spool_offset = offset;
+        return err;
+    };
+    tv.spool_offset = offset;
+    if (to_end) tv.row = tv.view.items.len -| 1;
+    return .none;
+}
+
+fn nextPage(tv: *TableView) Allocator.Error!Action {
+    if (tv.spool) |spool| {
+        const next = tv.spool_offset + tv.result.rows.len;
+        if (next >= spool.count()) return .{ .notice = "last page" };
+        if (next % spool_page_rows != 0 or tv.spool_history.items.len > 0) {
+            try tv.spool_history.append(tv.gpa, tv.spool_offset);
+            errdefer _ = tv.spool_history.pop();
+            return tv.loadSpoolPage(next, false);
+        }
+        return tv.loadSpoolPage(next, false);
+    }
     const b = &(tv.browse orelse return .none);
     if (tv.result.rows.len < b.page_size) return .{ .notice = "last page" };
     if (b.total) |total| {
@@ -1487,7 +1708,15 @@ fn nextPage(tv: *TableView) Action {
     return .reload;
 }
 
-fn prevPage(tv: *TableView) Action {
+fn prevPage(tv: *TableView, to_end: bool) Allocator.Error!Action {
+    if (tv.spool != null) {
+        if (tv.spool_offset == 0) return if (to_end) .none else .{ .notice = "first page" };
+        const has_history = tv.spool_history.items.len > 0;
+        const target = if (has_history) tv.spool_history.items[tv.spool_history.items.len - 1] else tv.spool_offset -| spool_page_rows;
+        const action = try tv.loadSpoolPage(target, to_end);
+        if (has_history and action == .none) _ = tv.spool_history.pop();
+        return action;
+    }
     const b = &(tv.browse orelse return .none);
     if (b.offset == 0) return .{ .notice = "first page" };
     if (tv.pending_browse_rollback == null) tv.pending_browse_rollback = .{ .offset = b.offset, .total = b.total };
@@ -1514,7 +1743,7 @@ pub fn draw(tv: *TableView, win: vaxis.Window) Allocator.Error!void {
     if (win.height < 4 or win.width < 10) return;
 
     const r = tv.result;
-    const footer_h: u16 = if (tv.browse != null or tv.editing_filter or tv.chooser != null or tv.fk_result != null) 2 else 1;
+    const footer_h: u16 = if (tv.browse != null or tv.spool != null or tv.editing_filter or tv.chooser != null or tv.fk_result != null) 2 else 1;
     const fk_h: u16 = if (tv.fk_result != null) @min(10, @max(5, win.height / 3), win.height -| footer_h) else 0;
     const grid_h = win.height - footer_h - fk_h;
     // title, gap, top border, header, divider, bottom border
@@ -1938,6 +2167,16 @@ fn drawFooter(tv: *TableView, a: Allocator, win: vaxis.Window, last_col: usize) 
                 if (b.total) |t| try info.print(a, " of {d}", .{t});
                 try info.print(a, " · row {d}", .{b.offset + tv.row + 1});
             }
+        } else if (tv.spool) |spool| {
+            const total = spool.count();
+            if (r.rows.len == 0) {
+                try info.print(a, " no rows", .{});
+            } else if (tv.view.items.len == 0) {
+                try info.print(a, " rows {d}–{d} of {d}{s} · 0/{d} matched", .{ tv.spool_offset + 1, tv.spool_offset + r.rows.len, total, if (spool.truncated()) "+" else "", r.rows.len });
+            } else {
+                try info.print(a, " rows {d}–{d} of {d}{s} · row {d}", .{ tv.spool_offset + 1, tv.spool_offset + r.rows.len, total, if (spool.truncated()) "+" else "", tv.spool_offset + tv.row + 1 });
+                if (tv.view.items.len != r.rows.len) try info.print(a, " ({d}/{d} matched)", .{ tv.view.items.len, r.rows.len });
+            }
         } else {
             try info.print(a, " row {d}/{d}", .{ if (tv.view.items.len == 0) 0 else tv.row + 1, tv.view.items.len });
             if (tv.view.items.len != r.rows.len) try info.print(a, " (of {d})", .{r.rows.len});
@@ -1973,6 +2212,8 @@ fn drawFooter(tv: *TableView, a: Allocator, win: vaxis.Window, last_col: usize) 
             " enter apply · esc cancel"
         else if (tv.fk_result != null)
             (if (win.width >= 52) " ↑↓ fields · enter full value · y copy · f/esc close" else if (win.width >= 32) " ↑↓ fields · enter full · f close" else " ↑↓ fields · f close")
+        else if (tv.spool != null)
+            (if (win.width >= 90) " n/p page · r refresh · / filter · s sort (this page) · y copy · e export all · q back" else if (win.width >= 44) " n/p page · r refresh · e export all · q back" else " n/p · r · q")
         else if (tv.browse == null)
             " / filter · s sort · c columns · y copy · e export · q back"
         else if (hint_width >= 87)

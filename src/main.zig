@@ -501,6 +501,7 @@ test {
     _ = @import("ui/Editor.zig");
     _ = @import("ui/Picker.zig");
     _ = @import("ui/Transcript.zig");
+    _ = @import("ui/Spool.zig");
     _ = App;
     _ = @import("ui/TableView.zig");
     _ = @import("ui/complete.zig");

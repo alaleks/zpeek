@@ -10,6 +10,7 @@ const db = @import("../db/db.zig");
 const lexer = @import("../sql/lexer.zig");
 const render = @import("../render.zig");
 const theme = @import("theme.zig");
+const Spool = @import("Spool.zig");
 
 const Transcript = @This();
 
@@ -29,6 +30,11 @@ pub const Content = union(enum) {
         total_rows: ?usize = null,
         /// Full-screen schema views show every retained row.
         expanded: bool = false,
+        /// Rows are still arriving; the status line shows progress instead of the final status.
+        streaming: bool = false,
+        /// Every row of a result too large to keep in `result`, which then holds
+        /// only the preview. Owned by the entry.
+        spool: ?*Spool = null,
     },
     message: struct { kind: MessageKind, text: []const u8 },
     /// SQL source shown with highlighting (function/view definitions).
@@ -46,7 +52,10 @@ pub const Entry = struct {
     retained_bytes: usize = 0,
 
     fn deinit(e: *Entry) void {
-        if (e.content == .result) e.content.result.result.deinit();
+        if (e.content == .result) {
+            e.content.result.result.deinit();
+            if (e.content.result.spool) |spool| spool.release();
+        }
         e.layout_arena.deinit();
         e.arena.deinit();
     }
@@ -54,7 +63,7 @@ pub const Entry = struct {
 
 /// Max rows of a result shown inline; the rest is in the table viewer.
 pub const inline_rows = 50;
-const max_col_width = 40;
+pub const max_col_width = 40;
 pub const max_entries = 200;
 pub const max_retained_bytes = 64 * 1024 * 1024;
 
@@ -76,6 +85,8 @@ layout_width: u16 = 0,
 layout_dirty: bool = true,
 layout_complete: bool = true,
 retained_bytes: usize = 0,
+/// The result that rows are currently streaming into, if any.
+live_entry: ?*Entry = null,
 
 pub fn init(gpa: Allocator) Transcript {
     return .{ .gpa = gpa };
@@ -95,6 +106,7 @@ pub fn clear(t: *Transcript) void {
         t.gpa.destroy(e);
     }
     t.entries.clearRetainingCapacity();
+    t.live_entry = null;
     t.scroll = 0;
     t.total_lines = 0;
     t.layout_dirty = true;
@@ -118,6 +130,8 @@ pub fn add(t: *Transcript, content: Content) Allocator.Error!void {
             .title = if (r.title) |s| try a.dupe(u8, s) else null,
             .total_rows = r.total_rows,
             .expanded = r.expanded,
+            .streaming = r.streaming,
+            .spool = r.spool,
         } },
         .message => |m| .{ .message = .{ .kind = m.kind, .text = try a.dupe(u8, m.text) } },
         .code => |s| .{ .code = try a.dupe(u8, s) },
@@ -125,7 +139,7 @@ pub fn add(t: *Transcript, content: Content) Allocator.Error!void {
     };
     e.retained_bytes = switch (e.content) {
         .input => |s| s.len,
-        .result => |r| r.result.retained_bytes,
+        .result => |r| r.result.retained_bytes +| spoolBytes(r.spool),
         .message => |m| m.text.len,
         .code => |s| s.len,
         .lines => |lines| blk: {
@@ -138,7 +152,63 @@ pub fn add(t: *Transcript, content: Content) Allocator.Error!void {
     };
     try t.entries.append(t.gpa, e);
     t.retained_bytes +|= e.retained_bytes;
+    if (e.content == .result and e.content.result.streaming) t.live_entry = e;
     t.scroll = 0;
+    t.layout_dirty = true;
+    t.layout_complete = false;
+}
+
+/// Memory a spool may keep resident; the rest of its rows live in a temporary file.
+fn spoolBytes(spool: ?*Spool) usize {
+    const s = spool orelse return 0;
+    return s.opts.memory_bytes +| s.opts.page_bytes;
+}
+
+/// Refreshes the streaming result: `preview` (when given) replaces the shown
+/// rows, `total_rows` and `elapsed_ms` feed the progress line. Returns false,
+/// leaving `preview` with the caller, when no result is streaming.
+pub fn updateLive(t: *Transcript, preview: ?db.Result, total_rows: usize, elapsed_ms: i64) bool {
+    const e = t.live_entry orelse return false;
+    const c = &e.content.result;
+    if (preview) |p| {
+        c.result.deinit();
+        c.result = p;
+        t.retained_bytes -|= e.retained_bytes;
+        e.retained_bytes = p.retained_bytes +| spoolBytes(c.spool);
+        t.retained_bytes +|= e.retained_bytes;
+    }
+    c.total_rows = total_rows;
+    c.elapsed_ms = elapsed_ms;
+    t.invalidate(e);
+    return true;
+}
+
+/// Ends streaming: `result` is the final display copy. A null `total_rows`
+/// means `result` holds every row; `spool` is then released. Returns false,
+/// leaving `result` with the caller, when no result is streaming.
+pub fn finishLive(t: *Transcript, result: db.Result, total_rows: ?usize, elapsed_ms: i64) bool {
+    const e = t.live_entry orelse return false;
+    const c = &e.content.result;
+    c.result.deinit();
+    c.result = result;
+    c.total_rows = total_rows;
+    c.elapsed_ms = elapsed_ms;
+    c.streaming = false;
+    if (total_rows == null) if (c.spool) |spool| {
+        spool.release();
+        c.spool = null;
+    };
+    t.retained_bytes -|= e.retained_bytes;
+    e.retained_bytes = result.retained_bytes +| spoolBytes(c.spool);
+    t.retained_bytes +|= e.retained_bytes;
+    t.live_entry = null;
+    t.invalidate(e);
+    return true;
+}
+
+fn invalidate(t: *Transcript, e: *Entry) void {
+    e.layout = &.{};
+    e.layout_width = 0;
     t.layout_dirty = true;
     t.layout_complete = false;
 }
@@ -149,8 +219,18 @@ pub fn compact(t: *Transcript) Allocator.Error!void {
     const newest = t.lastResult();
     for (t.entries.items) |e| {
         if (e.content != .result) continue;
+        if (e == t.live_entry) continue;
         const r = &e.content.result.result;
-        if (r == newest or e.content.result.total_rows != null) continue;
+        if (r == newest) continue;
+        if (e.content.result.spool) |spool| {
+            // The preview copy is already compact; only the newest result stays openable.
+            const bytes = spoolBytes(spool);
+            spool.release();
+            e.content.result.spool = null;
+            t.retained_bytes -|= bytes;
+            e.retained_bytes -|= bytes;
+        }
+        if (e.content.result.total_rows != null) continue;
         try t.compactEntry(e);
     }
 }
@@ -269,12 +349,111 @@ test "compact keeps shown rows of older results only" {
     try std.testing.expect(found);
 }
 
+fn lineContains(line: Line, needle: []const u8) bool {
+    for (line) |seg| if (std.mem.indexOf(u8, seg.text, needle) != null) return true;
+    return false;
+}
+
+fn previewResult(gpa: Allocator, rows: usize) !db.Result {
+    var b = db.ResultBuilder.init(gpa);
+    errdefer b.deinit();
+    try b.setColumns(try b.allocator().dupe([]const u8, &.{ "id", "name" }));
+    for (0..rows) |i| {
+        const row = try b.allocator().alloc(?[]const u8, 2);
+        row[0] = try std.fmt.allocPrint(b.allocator(), "{d}", .{i});
+        row[1] = "x";
+        try b.addRow(row, .{});
+    }
+    b.result.status = "done";
+    return b.finish();
+}
+
+test "a streaming result shows progress, grows in place and settles on finish" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    const spool = try Spool.create(gpa, std.testing.io, .{});
+    defer spool.release();
+    try spool.setColumns(&.{ "id", "name" });
+    try transcript.add(.{ .input = "select * from big" });
+    try transcript.add(.{ .result = .{ .result = try previewResult(gpa, 2), .elapsed_ms = 5, .total_rows = 2, .streaming = true, .spool = spool.retain() } });
+    try std.testing.expect(transcript.live_entry != null);
+    const entry = transcript.entries.items[1];
+    try ensureLayout(entry, 100);
+    try std.testing.expect(lineContains(entry.layout[entry.layout.len - 1], "streaming · 2 rows · 5 ms"));
+    try std.testing.expect(!lineContains(entry.layout[entry.layout.len - 1], "showing"));
+
+    try std.testing.expect(transcript.updateLive(null, 12_345, 80));
+    try ensureLayout(entry, 100);
+    const progress = entry.layout[entry.layout.len - 1];
+    try std.testing.expect(lineContains(progress, "streaming · 12345 rows · 80 ms"));
+    try std.testing.expect(lineContains(progress, "showing 2"));
+    try std.testing.expect(lineContains(progress, "ctrl+c to stop"));
+    try std.testing.expectEqual(@as(usize, 2 + 5), entry.layout.len);
+
+    try std.testing.expect(transcript.updateLive(try previewResult(gpa, 5), 12_345, 90));
+    try ensureLayout(entry, 100);
+    try std.testing.expectEqual(@as(usize, 5 + 5), entry.layout.len);
+
+    // Fits in the preview: the spool is released and the plain status returns.
+    try std.testing.expect(transcript.finishLive(try previewResult(gpa, 5), null, 95));
+    try std.testing.expect(transcript.live_entry == null);
+    try std.testing.expect(transcript.lastSpool() == null);
+    try std.testing.expectEqual(@as(u32, 1), spool.refs.load(.monotonic));
+    try ensureLayout(entry, 100);
+    const done = entry.layout[entry.layout.len - 1];
+    try std.testing.expect(lineContains(done, "done · 95 ms"));
+    try std.testing.expect(!lineContains(done, "streaming"));
+}
+
+test "finishing a large result keeps its spool until a newer result arrives" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    const spool = try Spool.create(gpa, std.testing.io, .{});
+    defer spool.release();
+    try spool.setColumns(&.{ "id", "name" });
+    try transcript.add(.{ .result = .{ .result = try previewResult(gpa, 3), .elapsed_ms = 1, .total_rows = 3, .streaming = true, .spool = spool.retain() } });
+    try std.testing.expect(transcript.finishLive(try previewResult(gpa, inline_rows), 90_000, 2_000));
+    try std.testing.expect(transcript.lastSpool() == spool);
+    try std.testing.expectEqual(@as(u32, 2), spool.refs.load(.monotonic));
+    const entry = transcript.entries.items[0];
+    try ensureLayout(entry, 100);
+    try std.testing.expect(lineContains(entry.layout[entry.layout.len - 1], "showing 50 of 90000 rows"));
+
+    // Compacting while it is the newest result must not touch it.
+    try transcript.compact();
+    try std.testing.expect(transcript.lastSpool() == spool);
+    try transcript.add(.{ .result = .{ .result = try previewResult(gpa, 1), .elapsed_ms = 1 } });
+    try transcript.compact();
+    try std.testing.expect(transcript.lastSpool() == null);
+    try std.testing.expectEqual(@as(u32, 1), spool.refs.load(.monotonic));
+    // The older entry still shows its 50 preview rows.
+    try std.testing.expectEqual(@as(usize, inline_rows), entry.content.result.result.rows.len);
+    try std.testing.expectEqual(@as(?usize, 90_000), entry.content.result.total_rows);
+}
+
+test "clearing the transcript forgets the live result" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    try transcript.add(.{ .result = .{ .result = try previewResult(gpa, 1), .elapsed_ms = 1, .total_rows = 1, .streaming = true } });
+    transcript.clear();
+    try std.testing.expect(transcript.live_entry == null);
+    try std.testing.expect(!transcript.updateLive(null, 5, 5));
+    var unused = try previewResult(gpa, 1);
+    defer unused.deinit();
+    try std.testing.expect(!transcript.finishLive(unused, null, 1));
+    try std.testing.expectEqual(@as(usize, 0), transcript.entries.items.len);
+}
+
 /// Drops old entries after the App has released any borrowed table result.
 pub fn prune(t: *Transcript) void {
     while (t.entries.items.len > 1 and
         (t.entries.items.len > max_entries or t.retained_bytes > max_retained_bytes))
     {
         const oldest = t.entries.orderedRemove(0);
+        if (t.live_entry == oldest) t.live_entry = null;
         t.retained_bytes -= oldest.retained_bytes;
         oldest.deinit();
         t.gpa.destroy(oldest);
@@ -348,15 +527,28 @@ fn dupeLines(a: Allocator, lines: []const Line) Allocator.Error![]const Line {
     return out;
 }
 
-/// Index of the newest entry holding a result with rows.
-pub fn lastResult(t: *const Transcript) ?*db.Result {
+/// The newest result entry that has rows.
+pub fn lastEntry(t: *const Transcript) ?*Entry {
     var i = t.entries.items.len;
     while (i > 0) {
         i -= 1;
         const e = t.entries.items[i];
-        if (e.content == .result and e.content.result.result.hasRows()) return &e.content.result.result;
+        if (e.content == .result and e.content.result.result.hasRows()) return e;
     }
     return null;
+}
+
+/// The newest result with rows. For a spooled result this is only the preview;
+/// use `lastSpool` for every row.
+pub fn lastResult(t: *const Transcript) ?*db.Result {
+    const e = t.lastEntry() orelse return null;
+    return &e.content.result.result;
+}
+
+/// The spool behind the newest result, when that result was too large to keep whole.
+pub fn lastSpool(t: *const Transcript) ?*Spool {
+    const e = t.lastEntry() orelse return null;
+    return e.content.result.spool;
 }
 
 pub fn scrollBy(t: *Transcript, delta: isize, viewport: u16) void {
@@ -465,7 +657,7 @@ fn ensureLayout(e: *Entry, width: u16) Allocator.Error!void {
         .lines => |ls| {
             for (ls) |line| try lines.append(a, line);
         },
-        .result => |r| try layoutResult(a, &lines, r.result, r.total_rows orelse r.result.rows.len, r.elapsed_ms, r.title, width, r.expanded),
+        .result => |r| try layoutResult(a, &lines, r.result, r.total_rows orelse r.result.rows.len, r.elapsed_ms, r.title, width, r.expanded, r.streaming),
     }
     e.layout = lines.items;
     e.layout_width = width;
@@ -847,6 +1039,7 @@ fn layoutResult(
     title: ?[]const u8,
     width: u16,
     expanded: bool,
+    streaming: bool,
 ) Allocator.Error!void {
     if (title) |t| try out.append(a, try a.dupe(Segment, &.{
         .{ .text = "  " },
@@ -926,7 +1119,11 @@ fn layoutResult(
     }
     try out.append(a, try ruleLine(a, widths[0..visible], "  └", "┴", "┘", hidden > 0));
 
-    try appendResultStatus(a, out, r, total_rows, shown_rows, hidden, elapsed_ms);
+    if (streaming) {
+        try appendStreamingStatus(a, out, total_rows, shown_rows, hidden, elapsed_ms);
+    } else {
+        try appendResultStatus(a, out, r, total_rows, shown_rows, hidden, elapsed_ms);
+    }
 }
 
 fn isIndexTable(title: ?[]const u8, columns: []const []const u8) bool {
@@ -1171,6 +1368,26 @@ fn layoutExpandedResult(
 
     try out.append(a, try ruleLine(a, widths, "  └", "┴", "┘", false));
     try appendResultStatus(a, out, r, total_rows, nrows, 0, elapsed_ms);
+}
+
+/// Status line while rows are still arriving.
+fn appendStreamingStatus(
+    a: Allocator,
+    out: *std.ArrayList(Line),
+    total_rows: usize,
+    shown_rows: usize,
+    hidden: usize,
+    elapsed_ms: i64,
+) Allocator.Error!void {
+    var status: std.ArrayList(u8) = .empty;
+    try status.print(a, "streaming · {d} row{s} · {d} ms", .{ total_rows, if (total_rows == 1) "" else "s", elapsed_ms });
+    if (shown_rows < total_rows) try status.print(a, " · showing {d}", .{shown_rows});
+    if (hidden > 0) try status.print(a, " · {d} column{s} hidden", .{ hidden, if (hidden == 1) "" else "s" });
+    try status.appendSlice(a, " — ctrl+o to browse, ctrl+c to stop");
+    try out.append(a, try a.dupe(Segment, &.{
+        .{ .text = "  └ ", .style = theme.dim },
+        .{ .text = status.items, .style = theme.warn },
+    }));
 }
 
 fn appendResultStatus(

@@ -17,6 +17,7 @@ const render = @import("../render.zig");
 const theme = @import("theme.zig");
 const Editor = @import("Editor.zig");
 const Transcript = @import("Transcript.zig");
+const Spool = @import("Spool.zig");
 const TableView = @import("TableView.zig");
 const Picker = @import("Picker.zig");
 const complete = @import("complete.zig");
@@ -45,13 +46,17 @@ const Event = union(enum) {
     focus_out,
     job_done,
     cancel_done,
+    stream_update,
     tick,
 };
 
 const Loop = vaxis.Loop(Event);
 
-/// Max rows kept for ad-hoc queries; protects memory on `select * from huge`.
+/// Max rows kept for non-streaming results (such as /explain).
 const console_row_limit = 10_000;
+/// Encoded bytes kept in memory per streamed console result before spilling to disk.
+const console_spool_memory_bytes = 4 * 1024 * 1024;
+const stream_notify_interval_ms = 50;
 const history_limit = 1000;
 const connect_job_timeout_ms = 30_000;
 const notify_threshold_ms = 5_000;
@@ -142,6 +147,28 @@ const Outcome = union(enum) {
     canceled,
 };
 
+const StreamDone = struct {
+    stmt_index: usize,
+    outcome: Outcome,
+    /// All rows streamed for this statement (full on success, partial on error/cancel).
+    spool: ?*Spool = null,
+    partial_ms: i64 = 0,
+};
+
+const LiveStream = struct {
+    mutex: Io.Mutex = .init,
+    notify_pending: std.atomic.Value(bool) = .init(false),
+    /// Active spool for the statement currently receiving rows (retained by LiveStream).
+    spool: ?*Spool = null,
+    stmt_index: usize = 0,
+    generation: u64 = 0,
+    stmt_started: ?Io.Timestamp = null,
+    /// Completed statements waiting for the UI thread to settle them.
+    done: std.ArrayList(StreamDone) = .empty,
+    /// Number of completed statements dropped because `done.append` ran out of memory.
+    dropped_done: usize = 0,
+};
+
 const Job = struct {
     arena: std.heap.ArenaAllocator,
     kind: JobKind,
@@ -150,6 +177,10 @@ const Job = struct {
     max_result_bytes: usize = 32 * 1024 * 1024,
     /// Stop at the first failing statement.
     stop_on_error: bool = true,
+    /// Stream console statements progressively into a Spool.
+    stream: bool = false,
+    spill_dir: ?Io.Dir = null,
+    live: LiveStream = .{},
     outcomes: std.ArrayList(Outcome) = .empty,
     /// Set by connect jobs.
     conn: ?db.Connection = null,
@@ -216,6 +247,14 @@ pending_save: std.ArrayList(u8) = .empty,
 frame_arena: std.heap.ArenaAllocator,
 history_path: ?[]const u8 = null,
 export_table: bool = false,
+spill_dir: ?Io.Dir = null,
+owns_spill_dir: bool = false,
+live_generation: u64 = 0,
+live_stmt: ?usize = null,
+live_shown_rows: usize = 0,
+live_total_rows: u64 = 0,
+live_elapsed_ms: i64 = -1,
+live_ddl: bool = false,
 
 const Popup = struct {
     completion: complete.Completion,
@@ -240,6 +279,7 @@ pub fn run(opts: Options) !void {
         .frame_arena = .init(opts.gpa),
     };
     defer app.deinit();
+    app.openSpillDir();
     try app.loadHistory();
     defer app.saveHistory();
 
@@ -338,6 +378,21 @@ fn deinit(app: *App) void {
     app.last_sql.deinit(app.gpa);
     app.pending_save.deinit(app.gpa);
     if (app.history_path) |path| app.gpa.free(path);
+    if (app.owns_spill_dir) if (app.spill_dir) |d| d.close(app.io);
+}
+
+fn openSpillDir(app: *App) void {
+    if (app.spill_dir != null) return;
+    const path = blk: {
+        for ([_][]const u8{ "TMPDIR", "TEMP", "TMP" }) |key| {
+            if (app.env.get(key)) |v| if (v.len > 0) break :blk v;
+        }
+        if (@import("builtin").os.tag != .windows) break :blk "/tmp";
+        return;
+    };
+    if (!std.fs.path.isAbsolute(path)) return;
+    app.spill_dir = Io.Dir.openDirAbsolute(app.io, path, .{}) catch return;
+    app.owns_spill_dir = true;
 }
 
 fn tickerTask(app: *App) void {
@@ -494,12 +549,18 @@ fn handleEventInner(app: *App, event: Event) !void {
             app.spinner +%= 1;
             app.dirty = true;
             if (app.job) |job| {
+                if (job.stream) app.drainLiveJob(job);
                 if (job.kind == .connect and !job.cancel_requested.load(.acquire) and
                     job.started.untilNow(app.io, .awake).toMilliseconds() >= connect_job_timeout_ms)
                 {
                     app.cancelJob(true);
                 }
             }
+        },
+        .stream_update => if (app.job) |job| {
+            job.live.notify_pending.store(false, .release);
+            if (job.stream) app.drainLiveJob(job);
+            app.dirty = true;
         },
         .job_done => if (app.job) |job| {
             job.query_finished = true;
@@ -1193,7 +1254,11 @@ fn handleTableKey(app: *App, key: vaxis.Key) !void {
     }
     if (key.matches('e', .{}) and !tv.editing_filter and !tv.editing_cell and tv.chooser == null and !tv.detail and tv.confirm_delete == null) {
         app.export_table = true;
-        app.setPicker(try Picker.init(app.gpa, .export_format, "Export current view · retained rows and visible columns", &.{ .{ .label = "CSV" }, .{ .label = "JSON" } }, false));
+        const prompt = if (tv.spool != null)
+            "Export all spooled rows · all columns in query order"
+        else
+            "Export current view · retained rows and visible columns";
+        app.setPicker(try Picker.init(app.gpa, .export_format, prompt, &.{ .{ .label = "CSV" }, .{ .label = "JSON" } }, false));
         return;
     }
     const action = try tv.handleKey(key);
@@ -1315,7 +1380,8 @@ fn executeSql(app: *App, text: []const u8, approved: bool) !void {
     const sqls = try a.alloc([]const u8, stmts.items.len);
     for (stmts.items, sqls) |s, *d| d.* = try a.dupe(u8, s);
     job.sqls = sqls;
-    job.max_rows = console_row_limit;
+    job.stream = true;
+    job.spill_dir = app.spill_dir;
     @import("../memory.zig").clear(&app.last_sql, app.gpa);
     try app.last_sql.appendSlice(app.gpa, text);
     try app.startJob(job);
@@ -1345,7 +1411,51 @@ fn openExportPath(app: *App, format: exporter.Format) !void {
     app.setPicker(try Picker.init(app.gpa, if (format == .csv) .export_csv else .export_json, if (format == .csv) "Export CSV · .csv added automatically · existing files are never overwritten" else "Export JSON · .json added automatically · existing files are never overwritten", &.{}, true));
 }
 
+fn saveSpool(io: Io, gpa: Allocator, path: []const u8, spool: *Spool, format: exporter.Format) !u64 {
+    var file = try Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer file.deinit(io);
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = file.file.writer(io, &buffer);
+    var formatter = exporter.StreamFormatter.init(gpa, &writer.interface, if (format == .csv) .csv else .json);
+    defer formatter.deinit();
+    spool.forEachBatch(gpa, formatter.streamOptions()) catch |err| switch (err) {
+        error.StreamStopped => return formatter.write_err orelse error.WriteFailed,
+        else => return err,
+    };
+    try formatter.finish();
+    try file.link(io);
+    return @intCast(formatter.total_rows);
+}
+
 fn exportResult(app: *App, format: exporter.Format, path: []const u8) !void {
+    const spool: ?*Spool = if (app.export_table and app.table_view != null)
+        app.table_view.?.spool
+    else
+        app.transcript.lastSpool();
+    if (spool) |s| {
+        const destination = try exporter.filePath(app.frame_arena.allocator(), path, format);
+        const exported = saveSpool(app.io, app.gpa, destination, s, format) catch |err| {
+            if (app.export_table) {
+                if (app.table_view) |tv| {
+                    app.notice.clearRetainingCapacity();
+                    try app.notice.print(app.gpa, "export failed: {t}", .{err});
+                    tv.notice = app.notice.items;
+                }
+            }
+            return app.transcript.addMessage(.err, "cannot export: {t} — use a new path; JSON columns need unique names", .{err});
+        };
+        if (app.export_table) {
+            if (app.table_view) |tv| tv.notice = "exported all spooled rows";
+        }
+        try app.transcript.addMessage(.ok, "exported {d} spooled rows to {s}{s}", .{
+            exported,
+            destination,
+            if (s.truncated()) " (source result was truncated)" else "",
+        });
+        return;
+    }
     const result = if (app.export_table and app.table_view != null) app.table_view.?.result else app.transcript.lastResult() orelse
         return app.transcript.addMessage(.warn, "no result to export — run a query first", .{});
     const selection: exporter.Selection = if (app.export_table and app.table_view != null)
@@ -2414,8 +2524,12 @@ fn openTablePicker(app: *App, purpose: Picker.Purpose) !void {
 }
 
 fn openLastResult(app: *App) !void {
-    const r = app.transcript.lastResult() orelse return app.transcript.addMessage(.dim, "no result to open yet", .{});
-    const tv = try TableView.init(app.gpa, r, false, "Result", null, app.conn_name, app.conn_color);
+    const tv = if (app.transcript.lastSpool()) |spool|
+        try TableView.initSpool(app.gpa, spool, "Result", app.conn_name, app.conn_color)
+    else blk: {
+        const r = app.transcript.lastResult() orelse return app.transcript.addMessage(.dim, "no result to open yet", .{});
+        break :blk try TableView.init(app.gpa, r, false, "Result", null, app.conn_name, app.conn_color);
+    };
     app.clearPicker();
     if (app.table_view) |old| old.deinit();
     app.table_view = tv;
@@ -2509,6 +2623,12 @@ fn startJob(app: *App, job: *Job) !void {
     app.ticker = try app.io.concurrent(tickerTask, .{app});
     errdefer app.stopTicker();
     app.job = job;
+    app.live_generation = 0;
+    app.live_stmt = null;
+    app.live_shown_rows = 0;
+    app.live_total_rows = 0;
+    app.live_elapsed_ms = -1;
+    app.live_ddl = false;
     app.busy.store(true, .release);
     app.setProgress(true);
     job.started = .now(app.io, .awake);
@@ -2553,6 +2673,12 @@ fn joinCancel(app: *App, job: *Job) void {
 
 fn destroyJob(app: *App, job: *Job) void {
     if (job.conn) |conn| conn.close();
+    if (job.live.spool) |spool| spool.release();
+    for (job.live.done.items) |*done| {
+        if (done.outcome == .result) done.outcome.result.result.deinit();
+        if (done.spool) |spool| spool.release();
+    }
+    job.live.done.deinit(app.gpa);
     for (job.outcomes.items) |*outcome| if (outcome.* == .result) outcome.result.result.deinit();
     job.arena.deinit();
     app.gpa.destroy(job);
@@ -2601,6 +2727,10 @@ fn jobTask(app: *App, job: *Job) void {
     }
 
     const conn = app.conn orelse return;
+    if (job.stream) {
+        app.runStreamingConsoleJob(job, conn);
+        return;
+    }
     var retained: usize = 0;
     for (job.sqls) |sql| {
         if (job.cancel_requested.load(.acquire)) {
@@ -2649,6 +2779,342 @@ fn jobTask(app: *App, job: *Job) void {
             job.outcomes.append(a, outcome) catch return;
             if (job.connection_lost or job.stop_on_error or outcome == .canceled) return;
         }
+    }
+}
+
+fn notifyStream(app: *App, job: *Job) void {
+    if (job.live.notify_pending.swap(true, .acq_rel)) return;
+    if (!(app.loop.tryPostEvent(.stream_update) catch false)) {
+        job.live.notify_pending.store(false, .release);
+    }
+}
+
+fn runStreamingConsoleJob(app: *App, job: *Job, conn: db.Connection) void {
+    const a = job.arena.allocator();
+    for (job.sqls, 0..) |sql, stmt_index| {
+        if (job.cancel_requested.load(.acquire)) {
+            app.pushStreamDone(job, .{ .stmt_index = stmt_index, .outcome = .canceled });
+            app.notifyStream(job);
+            return;
+        }
+        const StmtStream = struct {
+            app: *App,
+            job: *Job,
+            stmt_index: usize,
+            started: Io.Timestamp,
+            spool: ?*Spool = null,
+            last_notify_ms: i64 = 0,
+
+            fn ensureSpool(self: *@This(), columns: []const []const u8) db.StreamError!*Spool {
+                // Always start a fresh spool for a new result set so concurrent readers
+                // (TableView / export) holding the previous spool never see it reset.
+                const spool = try Spool.create(self.app.gpa, self.app.io, .{
+                    .spill_dir = self.job.spill_dir,
+                    .memory_bytes = console_spool_memory_bytes,
+                });
+                errdefer spool.release();
+                try spool.setColumns(columns);
+                if (self.spool) |old| old.release();
+                self.spool = spool;
+                const retained = spool.retain();
+                self.job.live.mutex.lockUncancelable(self.app.io);
+                if (self.job.live.spool) |old| old.release();
+                self.job.live.spool = retained;
+                self.job.live.stmt_index = self.stmt_index;
+                self.job.live.stmt_started = self.started;
+                self.job.live.generation +%= 1;
+                self.job.live.mutex.unlock(self.app.io);
+                return spool;
+            }
+
+            fn onBatch(ctx: ?*anyopaque, columns: []const []const u8, rows: []const []const ?[]const u8) db.StreamError!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.StreamStopped));
+                if (rows.len == 0) {
+                    if (columns.len == 0) return;
+                    _ = try self.ensureSpool(columns);
+                    self.last_notify_ms = self.started.untilNow(self.app.io, .awake).toMilliseconds();
+                    self.app.notifyStream(self.job);
+                    return;
+                }
+                const spool = self.spool orelse try self.ensureSpool(columns);
+                try spool.append(rows);
+                const now_ms = self.started.untilNow(self.app.io, .awake).toMilliseconds();
+                if (spool.count() <= Transcript.inline_rows or now_ms - self.last_notify_ms >= stream_notify_interval_ms) {
+                    self.last_notify_ms = now_ms;
+                    self.app.notifyStream(self.job);
+                }
+            }
+        };
+
+        var stmt: StmtStream = .{
+            .app = app,
+            .job = job,
+            .stmt_index = stmt_index,
+            .started = .now(app.io, .awake),
+        };
+        defer if (stmt.spool) |s| s.release();
+
+        const result = conn.queryOpts(app.gpa, sql, .{
+            .max_bytes = std.math.maxInt(usize),
+            .stream = .{ .ctx = &stmt, .on_batch = StmtStream.onBatch },
+        });
+        const ms = stmt.started.untilNow(app.io, .awake).toMilliseconds();
+        if (result) |r| {
+            var timed_result = r;
+            timed_result.elapsed_ms = ms;
+            const moved_spool = stmt.spool;
+            stmt.spool = null;
+            app.pushStreamDone(job, .{
+                .stmt_index = stmt_index,
+                .outcome = .{ .result = .{ .result = timed_result, .ms = ms } },
+                .spool = moved_spool,
+            });
+            app.notifyStream(job);
+        } else |e| {
+            const outcome: Outcome = switch (e) {
+                error.Canceled => .canceled,
+                error.StreamStopped => .canceled,
+                error.AccessDenied => .{ .failed = "connection access policy blocked this statement; nothing was run" },
+                error.OutOfMemory => .{ .failed = "out of memory" },
+                error.QueryFailed => .{ .failed = a.dupe(u8, conn.lastError()) catch "query failed" },
+                error.ConnectionLost => blk: {
+                    job.connection_lost = true;
+                    break :blk .{ .failed = a.dupe(u8, conn.lastError()) catch "connection lost" };
+                },
+            };
+            var partial: ?*Spool = null;
+            if (stmt.spool) |s| {
+                if (s.count() > 0) {
+                    partial = s;
+                    stmt.spool = null;
+                }
+            }
+            app.pushStreamDone(job, .{
+                .stmt_index = stmt_index,
+                .outcome = outcome,
+                .spool = partial,
+                .partial_ms = ms,
+            });
+            app.notifyStream(job);
+            if (job.connection_lost or job.stop_on_error or outcome == .canceled) return;
+        }
+    }
+}
+
+fn pushStreamDone(app: *App, job: *Job, done: StreamDone) void {
+    var owned = done;
+    job.live.mutex.lockUncancelable(app.io);
+    if (job.live.spool) |s| {
+        if (job.live.stmt_index == done.stmt_index) {
+            s.release();
+            job.live.spool = null;
+        }
+    }
+    job.live.done.append(app.gpa, owned) catch {
+        if (owned.outcome == .result) owned.outcome.result.result.deinit();
+        if (owned.spool) |s| s.release();
+        job.live.dropped_done += 1;
+    };
+    job.live.mutex.unlock(app.io);
+}
+
+fn drainLiveJob(app: *App, job: *Job) void {
+    const Active = struct {
+        spool: *Spool,
+        gen: u64,
+        stmt_index: usize,
+        started: ?Io.Timestamp,
+    };
+    var done_list: std.ArrayList(StreamDone) = .empty;
+    var active: ?Active = null;
+    var dropped_done: usize = 0;
+    job.live.mutex.lockUncancelable(app.io);
+    done_list = job.live.done;
+    job.live.done = .empty;
+    dropped_done = job.live.dropped_done;
+    job.live.dropped_done = 0;
+    if (job.live.spool) |s| {
+        active = .{
+            .spool = s.retain(),
+            .gen = job.live.generation,
+            .stmt_index = job.live.stmt_index,
+            .started = job.live.stmt_started,
+        };
+    }
+    job.live.mutex.unlock(app.io);
+    defer {
+        for (done_list.items) |*done| {
+            if (done.outcome == .result) done.outcome.result.result.deinit();
+            if (done.spool) |s| s.release();
+        }
+        done_list.deinit(app.gpa);
+        if (active) |act| act.spool.release();
+    }
+
+    for (done_list.items) |*done| {
+        app.finishStreamStatement(job, done) catch |err| {
+            app.transcript.addMessage(.err, "internal error: {t}", .{err}) catch {};
+        };
+    }
+
+    if (dropped_done > 0) {
+        if (app.transcript.live_entry != null) {
+            var empty: db.Result = .{ .arena = .init(app.gpa) };
+            empty.status = "out of memory";
+            if (!app.transcript.finishLive(empty, null, 0)) empty.deinit();
+            app.live_stmt = null;
+            app.live_shown_rows = 0;
+            app.live_total_rows = 0;
+            app.live_elapsed_ms = -1;
+        }
+        app.transcript.addMessage(.err, "out of memory while finishing query result", .{}) catch {};
+    }
+
+    const act = active orelse return;
+    const counted = act.spool.count();
+    const elapsed_ms = if (act.started) |t0| t0.untilNow(app.io, .awake).toMilliseconds() else 0;
+    if (app.transcript.live_entry == null or app.live_generation != act.gen) {
+        var preview = act.spool.readResult(app.gpa, 0, Transcript.inline_rows, Transcript.max_col_width) catch return;
+        const preview_len = preview.rows.len;
+        const total = @max(counted, preview_len);
+        if (app.transcript.live_entry != null) {
+            var empty: db.Result = .{ .arena = .init(app.gpa) };
+            if (!app.transcript.finishLive(empty, null, 0)) empty.deinit();
+        }
+        const title: ?[]const u8 = if (job.sqls.len > 1)
+            statementTitle(app.frame_arena.allocator(), job.sqls[act.stmt_index]) catch null
+        else
+            null;
+        const retained_spool = act.spool.retain();
+        app.transcript.add(.{ .result = .{
+            .result = preview,
+            .elapsed_ms = elapsed_ms,
+            .title = title,
+            .total_rows = @intCast(total),
+            .streaming = true,
+            .spool = retained_spool,
+        } }) catch {
+            preview.deinit();
+            retained_spool.release();
+            return;
+        };
+        app.live_generation = act.gen;
+        app.live_stmt = act.stmt_index;
+        app.live_shown_rows = preview_len;
+        app.live_total_rows = total;
+        app.live_elapsed_ms = elapsed_ms;
+    } else if (app.live_shown_rows < Transcript.inline_rows and counted > app.live_shown_rows) {
+        var preview = act.spool.readResult(app.gpa, 0, Transcript.inline_rows, Transcript.max_col_width) catch return;
+        const preview_len = preview.rows.len;
+        const total = @max(counted, preview_len);
+        if (app.transcript.updateLive(preview, @intCast(total), elapsed_ms)) {
+            app.live_shown_rows = preview_len;
+            app.live_total_rows = total;
+            app.live_elapsed_ms = elapsed_ms;
+        } else {
+            preview.deinit();
+        }
+    } else if (counted != app.live_total_rows or elapsed_ms != app.live_elapsed_ms) {
+        _ = app.transcript.updateLive(null, @intCast(counted), elapsed_ms);
+        app.live_total_rows = counted;
+        app.live_elapsed_ms = elapsed_ms;
+    }
+}
+
+fn finishStreamStatement(app: *App, job: *Job, done: *StreamDone) !void {
+    const multi = job.sqls.len > 1;
+    const title: ?[]const u8 = if (multi) try statementTitle(app.frame_arena.allocator(), job.sqls[done.stmt_index]) else null;
+    const matches_live = app.transcript.live_entry != null and app.live_stmt == done.stmt_index;
+    defer if (matches_live) {
+        app.live_stmt = null;
+        app.live_shown_rows = 0;
+        app.live_total_rows = 0;
+        app.live_elapsed_ms = -1;
+    };
+
+    switch (done.outcome) {
+        .result => |r| {
+            if (done.spool) |spool| {
+                const total = spool.count();
+                const keep_inline = total <= Transcript.inline_rows and !spool.isSpilled() and !spool.truncated() and !r.result.truncated;
+                var res = try spool.readResult(app.gpa, 0, Transcript.inline_rows, if (keep_inline) null else Transcript.max_col_width);
+                var res_owned = true;
+                errdefer if (res_owned) res.deinit();
+                res.status = try res.arena.allocator().dupe(u8, r.result.status);
+                res.affected_rows = r.result.affected_rows;
+                res.elapsed_ms = r.ms;
+                res.truncated = r.result.truncated or spool.truncated();
+                const total_rows: ?usize = if (keep_inline) null else @intCast(total);
+                if (matches_live) {
+                    if (app.transcript.finishLive(res, total_rows, r.ms)) {
+                        res_owned = false;
+                    }
+                } else {
+                    const attached: ?*Spool = if (keep_inline) null else spool.retain();
+                    errdefer if (attached) |s| s.release();
+                    try app.transcript.add(.{ .result = .{
+                        .result = res,
+                        .elapsed_ms = r.ms,
+                        .title = title,
+                        .total_rows = total_rows,
+                        .spool = attached,
+                    } });
+                    res_owned = false;
+                }
+            } else {
+                if (matches_live) {
+                    if (app.transcript.finishLive(r.result, null, r.ms)) {
+                        done.outcome = .canceled; // ownership moved to the transcript
+                    }
+                } else {
+                    try app.transcript.add(.{ .result = .{ .result = r.result, .elapsed_ms = r.ms, .title = title } });
+                    done.outcome = .canceled; // ownership moved to the transcript
+                }
+            }
+            if (isDdl(job.sqls[done.stmt_index])) app.live_ddl = true;
+        },
+        .failed => |msg| {
+            try app.settlePartialStream(done, title, matches_live, "failed");
+            try app.transcript.addMessage(.err, "{s}", .{msg});
+        },
+        .canceled => {
+            try app.settlePartialStream(done, title, matches_live, "canceled");
+            try app.transcript.addMessage(.warn, "canceled", .{});
+        },
+    }
+}
+
+fn settlePartialStream(app: *App, done: *StreamDone, title: ?[]const u8, matches_live: bool, status: []const u8) !void {
+    if (done.spool) |spool| {
+        const total = spool.count();
+        if (total > 0) {
+            var res = try spool.readResult(app.gpa, 0, Transcript.inline_rows, Transcript.max_col_width);
+            var res_owned = true;
+            errdefer if (res_owned) res.deinit();
+            res.status = try res.arena.allocator().dupe(u8, "partial");
+            res.elapsed_ms = done.partial_ms;
+            res.truncated = spool.truncated();
+            if (matches_live) {
+                if (app.transcript.finishLive(res, @intCast(total), done.partial_ms)) res_owned = false;
+            } else {
+                const retained = spool.retain();
+                errdefer retained.release();
+                try app.transcript.add(.{ .result = .{
+                    .result = res,
+                    .elapsed_ms = done.partial_ms,
+                    .title = title,
+                    .total_rows = @intCast(total),
+                    .spool = retained,
+                } });
+                res_owned = false;
+            }
+            return;
+        }
+    }
+    if (matches_live) {
+        var empty: db.Result = .{ .arena = .init(app.gpa) };
+        empty.status = status;
+        if (!app.transcript.finishLive(empty, null, done.partial_ms)) empty.deinit();
     }
 }
 
@@ -3300,6 +3766,11 @@ fn processJob(app: *App, job: *Job) !void {
             }
         },
         .console => {
+            if (job.stream) {
+                app.drainLiveJob(job);
+                if (app.live_ddl and !job.connection_lost and !job.cancel_uncertain) try app.startCacheLoad(false);
+                return;
+            }
             const multi = job.sqls.len > 1;
             var ddl = false;
             for (job.outcomes.items, 0..) |*o, i| {
@@ -4059,6 +4530,69 @@ test "browse edits cells from the grid and full value with full access only" {
     try std.testing.expectEqualStrings("", unchanged.rows[0][0].?);
 }
 
+test "browse follows a composite foreign key from either key column" {
+    const a = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try @import("../db/sqlite.zig").connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = undefined,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = conn,
+        .conn_params = .{ .kind = .sqlite, .database = ":memory:" },
+        .conn_name = "test",
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+    // Same `id` under two tenants: only the full (tenant, id) pair identifies the parent.
+    var setup = try conn.query(a,
+        \\create table parent(tenant text, id text, label text, primary key(tenant, id));
+        \\insert into parent values ('a', 'O''Brien', 'Alice'), ('b', 'O''Brien', 'Bob');
+        \\create table child(n integer primary key, tenant text, parent_id text, foreign key(tenant, parent_id) references parent(tenant, id));
+        \\insert into child values (1, 'b', 'O''Brien'), (2, 'b', null);
+        \\pragma foreign_keys = off;
+        \\insert into child values (3, 'missing', 'O''Brien');
+    );
+    setup.deinit();
+    try app.startBrowse("child", "");
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    const tv = app.table_view.?;
+    try std.testing.expectEqual(@as(usize, 2), tv.foreign_keys.items.len);
+
+    // `f` works on each column of the key and resolves the same parent row.
+    for ([_]usize{ 1, 2 }) |col| {
+        tv.row = 0;
+        tv.col = col;
+        try app.handleKey(.{ .codepoint = 'f' });
+        while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+        try std.testing.expectEqualStrings("parent", tv.fk_target.?);
+        try std.testing.expectEqualStrings("Bob", tv.fk_result.?.rows[0][2].?);
+        try app.handleKey(.{ .codepoint = 'f' });
+        try std.testing.expect(tv.fk_result == null);
+    }
+
+    // A NULL component does not start a lookup.
+    tv.row = 1;
+    tv.col = 1;
+    try app.handleKey(.{ .codepoint = 'f' });
+    try std.testing.expect(app.job == null);
+    try std.testing.expectEqualStrings("foreign key is NULL", tv.notice.?);
+
+    // A dangling reference reports a missing row instead of opening a preview.
+    tv.row = 2;
+    try app.handleKey(.{ .codepoint = 'f' });
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(tv.fk_result == null);
+    try std.testing.expectEqualStrings("referenced row not found", tv.notice.?);
+}
+
 fn databaseLabel(params: conninfo.Params, connection_name: []const u8) []const u8 {
     if (params.kind == .sqlite) return std.fs.path.basename(params.database);
     if (params.database.len > 0) return params.database;
@@ -4552,6 +5086,250 @@ test "config mode pastes via Cmd+V/Ctrl+V, ignores Super text, and cleans up ove
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 80, .height = 24, .screen = &screen };
     try app.drawPopup(app.frame_arena.allocator(), win, &popup, 15, 4);
     try std.testing.expectEqual(@as(usize, 5), popup.top);
+}
+
+test "progressive SQL editor streams first row before finish, pages past 10k rows, and exports all" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "streamed.csv" });
+    defer a.free(csv_path);
+    const json_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "streamed.json" });
+    defer a.free(json_path);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try db.connect(a, std.testing.io, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = conn,
+        .conn_params = .{ .kind = .sqlite, .database = ":memory:" },
+        .spill_dir = tmp.dir,
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+
+    // 15,000 rows exceeds the old 10,000-row console cap.
+    try app.editor.setText("with recursive n(x) as (select 1 union all select x + 1 from n where x < 15000) select x as id, 'row-' || x as label from n");
+    try app.submit();
+    try std.testing.expect(app.job != null and app.job.?.stream);
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(app.transcript.live_entry == null);
+    const entry = app.transcript.lastEntry().?;
+    try std.testing.expectEqual(@as(?usize, 15_000), entry.content.result.total_rows);
+    try std.testing.expectEqual(@as(usize, Transcript.inline_rows), entry.content.result.result.rows.len);
+    try std.testing.expect(!entry.content.result.result.truncated);
+    try std.testing.expect(app.transcript.lastSpool() != null);
+
+    // ctrl+o pages across all 15,000 rows via the spool.
+    try app.openLastResult();
+    const tv = app.table_view.?;
+    try std.testing.expect(tv.spool != null);
+    try std.testing.expectEqual(@as(usize, TableView.spool_page_rows), tv.result.rows.len);
+    for (0..14) |_| _ = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(@as(u64, 14_000), tv.spool_offset);
+    try std.testing.expectEqualStrings("14001", tv.result.rows[0][0].?);
+    try std.testing.expectEqualStrings("15000", tv.result.rows[999][0].?);
+
+    // Export from the spooled TableView writes every row, not just the visible page.
+    try app.handleTableKey(.{ .codepoint = 'e' });
+    try app.handlePickerKey(.{ .codepoint = vaxis.Key.enter });
+    try app.handlePickerKey(.{ .codepoint = 0, .text = csv_path[0 .. csv_path.len - 4] });
+    try app.handlePickerKey(.{ .codepoint = vaxis.Key.enter });
+    const csv = try Io.Dir.cwd().readFileAlloc(app.io, csv_path, a, .limited(2 * 1024 * 1024));
+    defer a.free(csv);
+    try std.testing.expect(std.mem.indexOf(u8, csv, "\"15000\",\"row-15000\"") != null);
+    try std.testing.expectEqualStrings("exported all spooled rows", tv.notice.?);
+    try app.handleTableKey(.{ .codepoint = 'q' });
+
+    // /export json from console mode also streams all 15,000 rows.
+    try app.runCommand(try app.tmpPrint("/export json {s}", .{json_path[0 .. json_path.len - 5]}));
+    const json = try Io.Dir.cwd().readFileAlloc(app.io, json_path, a, .limited(4 * 1024 * 1024));
+    defer a.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"15000\"") != null);
+}
+
+test "live console stream displays rows before the query finishes and settles partial errors" {
+    const Fake = struct {
+        first_sent: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        fail_after: bool = false,
+        cancel_after: bool = false,
+
+        const vtable: db.Connection.VTable = .{ .query = query, .last_error = lastError, .cancel = cancel, .close = close };
+
+        fn query(ptr: *anyopaque, gpa: Allocator, _: []const u8, opts: db.QueryOptions) db.QueryError!db.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const stream = opts.stream orelse unreachable;
+            try stream.on_batch(stream.ctx, &.{"n"}, &.{});
+            try stream.on_batch(stream.ctx, &.{"n"}, &.{&.{"1"}});
+            self.first_sent.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            var buf: [16]u8 = undefined;
+            for (2..80) |i| {
+                const s = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
+                try stream.on_batch(stream.ctx, &.{"n"}, &.{&.{s}});
+            }
+            if (self.cancel_after) return error.Canceled;
+            if (self.fail_after) return error.QueryFailed;
+            var res: db.Result = .{ .arena = .init(gpa) };
+            res.status = "79 rows";
+            return res;
+        }
+
+        fn lastError(_: *anyopaque) []const u8 {
+            return "mid-stream error";
+        }
+        fn cancel(_: *anyopaque) void {}
+        fn close(_: *anyopaque) void {}
+    };
+
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var fake: Fake = .{};
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = .{ .ptr = &fake, .vtable = &Fake.vtable, .kind = .postgres },
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+
+    // 1. First row arrives and renders while query is still blocked.
+    try app.editor.setText("select n");
+    try app.submit();
+    while (app.transcript.live_entry == null) {
+        try app.handleEvent(try app.loop.nextEvent());
+    }
+    try std.testing.expect(app.job != null);
+    try std.testing.expectEqual(@as(usize, 1), app.transcript.live_entry.?.content.result.result.rows.len);
+    try std.testing.expect(app.transcript.live_entry.?.content.result.streaming);
+    // ctrl+o works while streaming.
+    try app.openLastResult();
+    try std.testing.expect(app.table_view.?.spool != null);
+    try app.handleTableKey(.{ .codepoint = 'q' });
+
+    fake.release.store(true, .release);
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(app.transcript.live_entry == null);
+    try std.testing.expectEqual(@as(?usize, 79), app.transcript.lastEntry().?.content.result.total_rows);
+    try std.testing.expectEqualStrings("79 rows", app.transcript.lastEntry().?.content.result.result.status);
+
+    // 2. Progress-only updates allocate zero bytes once all 50 preview rows are loaded.
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    const prev_gpa = app.gpa;
+    app.gpa = prev_gpa;
+    const job = try app.newJob(.console);
+    job.stream = true;
+    job.sqls = try job.arena.allocator().dupe([]const u8, &.{"select n"});
+    const spool = try Spool.create(a, app.io, .{});
+    defer spool.release();
+    try spool.setColumns(&.{"n"});
+    for (0..60) |i| {
+        var buf: [16]u8 = undefined;
+        try spool.append(&.{&.{std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable}});
+    }
+    job.live.spool = spool.retain();
+    job.live.generation = 1;
+    job.live.stmt_index = 0;
+    app.job = job;
+    app.drainLiveJob(job);
+    try std.testing.expectEqual(@as(usize, Transcript.inline_rows), app.live_shown_rows);
+    try spool.append(&.{&.{"61"}});
+    app.gpa = counted.allocator();
+    const allocs_before = counted.allocations;
+    app.drainLiveJob(job);
+    app.gpa = prev_gpa;
+    try std.testing.expectEqual(allocs_before, counted.allocations);
+    try std.testing.expectEqual(@as(?usize, 61), app.transcript.live_entry.?.content.result.total_rows);
+    app.transcript.clear();
+    app.job = null;
+    app.destroyJob(job);
+
+    // 3. Error mid-stream preserves partial rows and reports the error.
+    fake = .{ .fail_after = true, .release = .init(true) };
+    try app.editor.setText("select n");
+    try app.submit();
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(app.transcript.live_entry == null);
+    try std.testing.expectEqualStrings("partial", app.transcript.lastEntry().?.content.result.result.status);
+    try std.testing.expectEqual(@as(?usize, 79), app.transcript.lastEntry().?.content.result.total_rows);
+    const last_msg = app.transcript.entries.items[app.transcript.entries.items.len - 1].content.message;
+    try std.testing.expectEqualStrings("mid-stream error", last_msg.text);
+
+    // 4. Dropped completion (OOM in pushStreamDone) still settles the live entry out of streaming.
+    const drop_job = try app.newJob(.console);
+    drop_job.stream = true;
+    drop_job.sqls = try drop_job.arena.allocator().dupe([]const u8, &.{"select n"});
+    const drop_spool = try Spool.create(a, app.io, .{});
+    defer drop_spool.release();
+    try drop_spool.setColumns(&.{"n"});
+    try drop_spool.append(&.{&.{"1"}});
+    drop_job.live.spool = drop_spool.retain();
+    drop_job.live.generation = 1;
+    drop_job.live.stmt_index = 0;
+    app.job = drop_job;
+    app.drainLiveJob(drop_job);
+    try std.testing.expect(app.transcript.live_entry != null);
+    drop_job.live.spool.?.release();
+    drop_job.live.spool = null;
+    drop_job.live.dropped_done = 1;
+    app.drainLiveJob(drop_job);
+    try std.testing.expect(app.transcript.live_entry == null);
+    try std.testing.expectEqualStrings("out of memory while finishing query result", app.transcript.entries.items[app.transcript.entries.items.len - 1].content.message.text);
+    app.job = null;
+    app.destroyJob(drop_job);
+}
+
+test "multi-statement streaming console keeps both results and refreshes cache on DDL" {
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try db.connect(a, std.testing.io, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = conn,
+        .conn_params = .{ .kind = .sqlite, .database = ":memory:" },
+    };
+    defer app.deinit();
+    app.loop = .init(app.io, &app.tty, &app.vx);
+
+    try app.editor.setText("create table items(id integer primary key, name text); insert into items values (1,'a'),(2,'b'); select id, name from items order by id");
+    try app.submit();
+    while (app.job != null) try app.handleEvent(try app.loop.nextEvent());
+    try std.testing.expect(app.transcript.live_entry == null);
+    try std.testing.expectEqual(@as(usize, 2), app.transcript.lastResult().?.rows.len);
+    try std.testing.expectEqualStrings("b", app.transcript.lastResult().?.rows[1][1].?);
+    try std.testing.expect(app.cache != null);
 }
 
 test "table mode Ctrl+C marks job canceled and failed browse reload reverts filter" {

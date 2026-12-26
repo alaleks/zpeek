@@ -310,6 +310,7 @@ const My = struct {
         var b: db.ResultBuilder = .init(gpa);
         b.stream = opts.stream;
         errdefer b.deinit();
+        errdefer if (!b.stream_failed) b.flushStream() catch {};
         const a = b.allocator();
         var failure: ?error{ QueryFailed, Canceled } = null;
 

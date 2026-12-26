@@ -76,7 +76,7 @@ Headers identify key columns: `PK` means primary key, `UQ` means a column belong
 | `n` / `p` | Next / previous page |
 | `enter` | Show the full cell value |
 | `F2` / `e` in the full cell value | Edit the selected cell (`F2` also works in the grid) |
-| `f` on an FK cell | Preview the referenced row below the table |
+| `f` on an FK cell | Preview the referenced row below the table. For a composite foreign key, `f` works on any of its columns and matches the row by all of them; if any column is `NULL`, no lookup is made |
 | `↑` / `↓` or `J` / `K` in FK preview | Select a field in the related row |
 | `enter` / `y` in FK preview | Show the full selected value / copy it |
 | `f` / `esc` / `q` in FK preview | Close the related row |
@@ -117,7 +117,7 @@ Export the last retained query result:
 /export json ./result
 ```
 
-Omit the path to enter it in a dialog. In a table or plan viewer, press `e`, choose CSV or JSON, and enter a new file path. The selected format's `.csv` or `.json` extension is appended automatically unless the filename already ends with it (case-insensitive). Table export includes the current visible columns and retained rows in their displayed sort/filter order. In `/browse`, that means the current page, not the entire database table.
+Omit the path to enter it in a dialog. In a table or plan viewer, press `e`, choose CSV or JSON, and enter a new file path. The selected format's `.csv` or `.json` extension is appended automatically unless the filename already ends with it (case-insensitive). Table export includes the current visible columns and retained rows in their displayed sort/filter order. For a large streamed console result backed by a spool, export streams all spooled rows directly to disk in constant memory. In `/browse`, that means the current page, not the entire database table.
 
 The export command refuses to overwrite an existing file. It writes a temporary file and moves it into place when complete. On Unix, the new file is private to your user.
 
@@ -163,11 +163,11 @@ Plans open in the full-screen table viewer. Move between steps and columns, use 
 
 ## Result limits
 
-The console shows 50 rows. `ctrl+o` opens the retained result in the full-screen viewer. Ad-hoc queries retain up to 10,000 rows and 16 MiB of row data.
+The console shows up to 50 rows inline and streams rows as they arrive, showing progress while the query runs. `ctrl+o` opens the newest result in the full-screen viewer (including while rows are still streaming). Small results (up to 50 rows) stay inline with full cell values. Larger results are stored in a paged spool: up to 4 MiB of encoded rows stay in memory, and additional pages spill to an unlinked temporary file (up to 2 GiB total) so the viewer can page through them 1,000 rows at a time (`n` / `p`) without retaining the entire result in RAM. If no temporary directory is available, the spool stops at the 4 MiB in-memory limit and marks the result as truncated.
 
-Once a newer result arrives, older results keep only cell previews for the first 50 rows. Full cell values, viewing and export remain available for the newest retained result.
+Once a newer result arrives, older results release their spool and keep only cell previews for the first 50 rows. Full cell values, viewing and export remain available for the newest result.
 
-An interactive SQL batch has a 32 MiB budget for saved results, including their row indexes and allocated capacity. Each query also has to fit within the remaining row-data budget. If a returned result exceeds the budget, zpeek discards it, reports an error and skips the remaining statements.
+Non-streaming commands such as `/explain` still cap results at 10,000 rows, and non-streaming batches have a 32 MiB budget for saved results, including their row indexes and allocated capacity. If a returned result exceeds the budget, zpeek discards it, reports an error and skips the remaining statements.
 
 The statement that produced that result has already run. Earlier changes are not rolled back. The process can use more than 32 MiB because active queries and the interface need memory too.
 

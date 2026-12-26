@@ -100,6 +100,7 @@ pub const ResultBuilder = struct {
     stream_rows: usize = 0,
     batch_bytes: usize = 0,
     batches_sent: usize = 0,
+    stream_failed: bool = false,
 
     pub fn init(gpa: Allocator) ResultBuilder {
         return .{ .gpa = gpa, .result = .{ .arena = .init(gpa) }, .batch_arena = .init(gpa) };
@@ -151,7 +152,10 @@ pub const ResultBuilder = struct {
         if (b.stream != null) try b.flushStream();
         std.debug.assert(b.rows.items.len == 0);
         b.result.columns = names;
-        if (b.stream) |s| if (names.len > 0) try s.on_batch(s.ctx, names, &.{});
+        if (b.stream) |s| if (names.len > 0) s.on_batch(s.ctx, names, &.{}) catch |err| {
+            b.stream_failed = true;
+            return err;
+        };
     }
 
     pub fn commitRow(b: *ResultBuilder, row: RowBuffer) (Allocator.Error || error{StreamStopped})!void {
@@ -168,7 +172,10 @@ pub const ResultBuilder = struct {
     pub fn flushStream(b: *ResultBuilder) (Allocator.Error || error{StreamStopped})!void {
         const s = b.stream orelse return;
         if (b.rows.items.len > 0) {
-            try s.on_batch(s.ctx, b.result.columns, b.rows.items);
+            s.on_batch(s.ctx, b.result.columns, b.rows.items) catch |err| {
+                b.stream_failed = true;
+                return err;
+            };
             b.batches_sent += 1;
         }
         b.rows.clearRetainingCapacity();
@@ -268,6 +275,25 @@ test "short results fit in a small allocation budget" {
     try std.testing.expect(result.capacity() < memory.len);
     try std.testing.expectEqualStrings("日本", result.rows[0][1].?);
     try std.testing.expect(result.rows[0][2] == null);
+}
+
+test "stream_failed marks failed callbacks so cleanup does not replay them" {
+    const Failing = struct {
+        calls: usize = 0,
+        fn onBatch(ctx: ?*anyopaque, _: []const []const u8, _: []const []const ?[]const u8) StreamError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return error.StreamStopped;
+        }
+    };
+    var failing: Failing = .{};
+    var b = ResultBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    b.stream = .{ .ctx = &failing, .on_batch = Failing.onBatch };
+    try std.testing.expectError(error.StreamStopped, b.setColumns(&.{"id"}));
+    try std.testing.expect(b.stream_failed);
+    if (!b.stream_failed) try b.flushStream();
+    try std.testing.expectEqual(@as(usize, 1), failing.calls);
 }
 
 test "row chunks bound backing allocations and preserve earlier values" {

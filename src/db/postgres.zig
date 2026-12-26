@@ -262,6 +262,7 @@ const Pg = struct {
         var b: db.ResultBuilder = .init(gpa);
         b.stream = opts.stream;
         errdefer b.deinit();
+        errdefer if (!b.stream_failed) b.flushStream() catch {};
         const a = b.allocator();
         var failed = false;
         var canceled = false;
