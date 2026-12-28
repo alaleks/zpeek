@@ -295,12 +295,10 @@ const Pg = struct {
                     }
                     var r: Io.Reader = .fixed(m);
                     const n = try r.takeInt(u16, .big);
-                    const value_bytes = try dataRowBytes(r, n);
+                    const values = try b.scratchFields(n);
+                    const value_bytes = try readFields(r, values);
                     var row = (try b.allocRow(n, value_bytes, opts)) orelse continue;
-                    for (0..n) |i| {
-                        const len = try r.takeInt(i32, .big);
-                        row.put(i, if (len < 0) null else try r.take(@intCast(len)));
-                    }
+                    for (values, 0..) |value, i| row.put(i, value);
                     try b.commitRow(row);
                 },
                 'C' => {
@@ -678,22 +676,23 @@ test "scram matches RFC 7677 example" {
     try std.testing.expect(s.verifyServer("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="));
 }
 
-fn dataRowBytes(reader: Io.Reader, ncols: usize) !usize {
-    var sizes = reader;
+fn readFields(packet: Io.Reader, fields: []?[]const u8) !usize {
+    var r = packet;
     var value_bytes: usize = 0;
-    for (0..ncols) |_| {
-        const len = try sizes.takeInt(i32, .big);
-        if (len >= 0) {
-            value_bytes +|= @as(usize, @intCast(len));
-            _ = try sizes.take(@intCast(len));
-        }
+    for (fields) |*field| {
+        const len = try r.takeInt(i32, .big);
+        field.* = if (len < 0) null else try r.take(@intCast(len));
+        if (field.*) |value| value_bytes +|= value.len;
     }
     return value_bytes;
 }
 
-test "row preflight counts nulls and rejects incomplete values" {
-    try std.testing.expectEqual(@as(usize, 3), try dataRowBytes(.fixed("\x00\x00\x00\x03abc\xff\xff\xff\xff"), 2));
-    try std.testing.expectError(error.EndOfStream, dataRowBytes(.fixed("\x03"), 2));
+test "read fields preserves nulls and rejects incomplete values" {
+    var fields: [2]?[]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try readFields(.fixed("\x00\x00\x00\x03abc\xff\xff\xff\xff"), &fields));
+    try std.testing.expectEqualStrings("abc", fields[0].?);
+    try std.testing.expect(fields[1] == null);
+    try std.testing.expectError(error.EndOfStream, readFields(.fixed("\x03"), &fields));
 }
 
 fn receiveMessage(r: *Io.Reader, message: *std.ArrayList(u8), gpa: Allocator, skip_rows: bool) Pg.Error!u8 {

@@ -92,6 +92,7 @@ pub const ResultBuilder = struct {
     result: Result,
     gpa: Allocator,
     rows: std.ArrayList([]const ?[]const u8) = .empty,
+    fields: std.ArrayList(?[]const u8) = .empty,
     row_chunk: []align(@alignOf(?[]const u8)) u8 = &.{},
     next_chunk_bytes: usize = 8 * 1024,
     stored_bytes: usize = 0,
@@ -126,6 +127,12 @@ pub const ResultBuilder = struct {
 
     pub fn totalRows(b: *const ResultBuilder) usize {
         return if (b.stream != null) b.stream_rows else b.rows.items.len;
+    }
+
+    /// Borrowed from the current packet until RowBuffer.put copies the values.
+    pub fn scratchFields(b: *ResultBuilder, count: usize) ![]?[]const u8 {
+        try b.fields.resize(b.gpa, count);
+        return b.fields.items;
     }
 
     pub fn allocRow(b: *ResultBuilder, ncols: usize, value_bytes: usize, opts: QueryOptions) Allocator.Error!?RowBuffer {
@@ -225,6 +232,7 @@ pub const ResultBuilder = struct {
 
     pub fn deinit(b: *ResultBuilder) void {
         b.batch_arena.deinit();
+        b.fields.deinit(b.gpa);
         b.rows.deinit(b.gpa);
         b.result.deinit();
     }

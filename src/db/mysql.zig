@@ -374,19 +374,10 @@ const My = struct {
                             failure = if (p.len >= 3 and std.mem.readInt(u16, p[1..3], .little) == 1317) error.Canceled else error.QueryFailed;
                             break;
                         }
-                        var rr: Io.Reader = .fixed(p);
-                        const value_bytes = try dataRowBytes(rr, ncols);
+                        const values = try b.scratchFields(ncols);
+                        const value_bytes = try readFields(.fixed(p), values);
                         var row = (try b.allocRow(ncols, value_bytes, opts)) orelse continue;
-                        for (0..ncols) |i| {
-                            const lead = try rr.peekByte();
-                            if (lead == 0xFB) {
-                                rr.toss(1);
-                                row.put(i, null);
-                            } else {
-                                const len: usize = @intCast(try readLenenc(&rr));
-                                row.put(i, try rr.take(len));
-                            }
-                        }
+                        for (values, 0..) |value, i| row.put(i, value);
                         try b.commitRow(row);
                     }
                     const n = b.totalRows();
@@ -810,24 +801,28 @@ test "lenenc" {
     }
 }
 
-fn dataRowBytes(reader: Io.Reader, ncols: usize) !usize {
-    var sizes = reader;
+fn readFields(packet: Io.Reader, fields: []?[]const u8) !usize {
+    var r = packet;
     var value_bytes: usize = 0;
-    for (0..ncols) |_| {
-        if (try sizes.peekByte() == 0xFB) {
-            sizes.toss(1);
-        } else {
-            const len: usize = @intCast(try readLenenc(&sizes));
-            value_bytes +|= len;
-            _ = try sizes.take(len);
+    for (fields) |*field| {
+        if (try r.peekByte() == 0xFB) {
+            r.toss(1);
+            field.* = null;
+            continue;
         }
+        const len: usize = @intCast(try readLenenc(&r));
+        field.* = try r.take(len);
+        value_bytes +|= len;
     }
     return value_bytes;
 }
 
-test "row preflight counts nulls and rejects incomplete values" {
-    try std.testing.expectEqual(@as(usize, 3), try dataRowBytes(.fixed("\x03abc\xfb"), 2));
-    try std.testing.expectError(error.EndOfStream, dataRowBytes(.fixed("\x03"), 2));
+test "read fields preserves nulls and rejects incomplete values" {
+    var fields: [2]?[]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try readFields(.fixed("\x03abc\xfb"), &fields));
+    try std.testing.expectEqualStrings("abc", fields[0].?);
+    try std.testing.expect(fields[1] == null);
+    try std.testing.expectError(error.EndOfStream, readFields(.fixed("\x03"), &fields));
 }
 
 test "rsaEncryptPassword rejects empty bitstring without panicking" {

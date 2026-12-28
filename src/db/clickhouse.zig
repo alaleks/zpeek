@@ -144,25 +144,31 @@ const BodySink = struct {
             return b.setColumns(names.items);
         }
         const ncols = b.result.columns.len;
+        if (std.mem.indexOfScalar(u8, line, '\\') == null and std.mem.countScalar(u8, line, '\t') == ncols - 1) {
+            var row = (try b.allocRow(ncols, line.len - (ncols - 1), s.opts)) orelse return;
+            for (0..ncols) |i| row.put(i, fields.next() orelse "");
+            return b.commitRow(row);
+        }
         var value_bytes: usize = 0;
         for (0..ncols) |_| value_bytes +|= decodedSize(fields.next() orelse "");
         var row = (try b.allocRow(ncols, value_bytes, s.opts)) orelse return;
         fields.reset();
-        for (0..ncols) |i| putField(&row, i, fields.next() orelse "");
+        for (0..ncols) |i| {
+            const field = fields.next() orelse "";
+            if (std.mem.eql(u8, field, "\\N")) {
+                row.put(i, null);
+            } else if (std.mem.indexOfScalar(u8, field, '\\') == null) {
+                row.put(i, field);
+            } else {
+                unescapeInto(row.reserve(i, decodedSize(field)), field);
+            }
+        }
         try b.commitRow(row);
     }
 };
 
-fn putField(row: *db.RowBuffer, index: usize, field: []const u8) void {
-    if (std.mem.eql(u8, field, "\\N")) {
-        row.put(index, null);
-        return;
-    }
-    const dest = row.reserve(index, decodedSize(field));
-    unescapeInto(dest, field);
-}
-
 fn decodedSize(field: []const u8) usize {
+    if (std.mem.indexOfScalar(u8, field, '\\') == null) return field.len;
     if (std.mem.eql(u8, field, "\\N")) return 0;
     var size: usize = 0;
     var i: usize = 0;
@@ -768,6 +774,24 @@ test "stream limits preserve exact row counts and raw trailing newlines" {
         try std.testing.expectEqual(case.rows, builder.rows.items.len);
         try std.testing.expectEqual(case.truncated, builder.result.truncated);
     }
+}
+
+test "plain TSV preserves empty columns and exact byte limits" {
+    const a = std.testing.allocator;
+    const body = "a\tb\tc\n1\t\txyz\n2\tx\tyyy\n";
+    var reader: Io.Reader = .fixed(body);
+    var response: Ch.Response = .{ .status = 200 };
+    defer response.deinit(a);
+    const format = "TabSeparatedWithNames";
+    @memcpy(response.format_buf[0..format.len], format);
+    response.format_len = format.len;
+    var builder: db.ResultBuilder = .init(a);
+    defer builder.deinit();
+    try readBody(a, &reader, &response, &builder, .{ .max_bytes = 3 * @sizeOf(?[]const u8) + 4 }, body.len, false);
+    try std.testing.expectEqual(@as(usize, 1), builder.rows.items.len);
+    try std.testing.expectEqualStrings("", builder.rows.items[0][1].?);
+    try std.testing.expectEqualStrings("xyz", builder.rows.items[0][2].?);
+    try std.testing.expect(builder.result.truncated);
 }
 
 test "streamed TSV survives chunk boundaries and drains trailers after row limits" {

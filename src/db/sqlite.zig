@@ -67,6 +67,7 @@ const Sqlite = struct {
         const a = b.allocator();
         var types: std.ArrayList(db.SqliteType) = .empty;
         const ncols: usize = @intCast(c.sqlite3_column_count(s));
+        const cells = try a.alloc(Cell, ncols);
         const word = firstWord(std.mem.span(c.sqlite3_sql(s)));
         const dml = isDml(word) or (std.ascii.eqlIgnoreCase(word, "with") and c.sqlite3_stmt_readonly(s) == 0);
         if (ncols > 0) {
@@ -102,7 +103,16 @@ const Sqlite = struct {
                     c.SQLITE_BLOB => .blob,
                     else => .null_value,
                 });
-                const size: usize = @intCast(c.sqlite3_column_bytes(s, index));
+                const ptr = switch (storage) {
+                    c.SQLITE_NULL => null,
+                    c.SQLITE_BLOB => @as(?[*]const u8, @ptrCast(c.sqlite3_column_blob(s, index))),
+                    else => c.sqlite3_column_text(s, index),
+                };
+                const size: usize = if (ptr == null) 0 else @intCast(c.sqlite3_column_bytes(s, index));
+                cells[i] = .{
+                    .value = if (ptr) |bytes| bytes[0..size] else if (storage == c.SQLITE_NULL) null else "",
+                    .blob = storage == c.SQLITE_BLOB,
+                };
                 value_bytes +|= if (storage == c.SQLITE_BLOB) hexBlobLen(size) else size;
             }
             var row = (try b.allocRow(ncols, value_bytes, opts)) orelse {
@@ -110,7 +120,12 @@ const Sqlite = struct {
                 if (dml) continue;
                 break;
             };
-            for (0..ncols) |i| putColumn(&row, s, i);
+            for (cells, 0..) |cell, i| {
+                if (cell.blob) {
+                    const bytes = cell.value orelse "";
+                    hexBlobInto(row.reserve(i, hexBlobLen(bytes.len)), bytes);
+                } else row.put(i, cell.value);
+            }
             try b.commitRow(row);
         }
         b.result.sqlite_types = types.items;
@@ -134,28 +149,8 @@ const Sqlite = struct {
         }
     }
 
-    fn putColumn(row: *db.RowBuffer, s: *c.sqlite3_stmt, i: usize) void {
-        const index: c_int = @intCast(i);
-        switch (c.sqlite3_column_type(s, index)) {
-            c.SQLITE_NULL => row.put(i, null),
-            c.SQLITE_BLOB => {
-                const len: usize = @intCast(c.sqlite3_column_bytes(s, index));
-                const ptr: [*]const u8 = @ptrCast(c.sqlite3_column_blob(s, index) orelse {
-                    row.put(i, "");
-                    return;
-                });
-                hexBlobInto(row.reserve(i, hexBlobLen(len)), ptr[0..len]);
-            },
-            else => {
-                const ptr = c.sqlite3_column_text(s, index) orelse {
-                    row.put(i, "");
-                    return;
-                };
-                const len: usize = @intCast(c.sqlite3_column_bytes(s, index));
-                row.put(i, ptr[0..len]);
-            },
-        }
-    }
+    // SQLite owns the values until the next step.
+    const Cell = struct { value: ?[]const u8, blob: bool };
 
     fn setError(self: *Sqlite) void {
         self.err.set(self.gpa, "ERROR: {s}", .{std.mem.span(c.sqlite3_errmsg(self.handle))});
@@ -293,6 +288,21 @@ test "oversized text is rejected before allocation and BLOB uses preview size" {
     var count = try conn.query(a, "select count(*) from t");
     defer count.deinit();
     try std.testing.expectEqualStrings("3", count.rows[0][0].?);
+}
+
+test "borrowed SQLite values survive subsequent steps and distinguish empty values from NULL" {
+    const a = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    defer conn.close();
+    var result = try conn.query(a, "select 42, '', null, x'' union all select 99, 'text', 1, x'ab'");
+    defer result.deinit();
+    try std.testing.expectEqualStrings("42", result.rows[0][0].?);
+    try std.testing.expectEqualStrings("", result.rows[0][1].?);
+    try std.testing.expect(result.rows[0][2] == null);
+    try std.testing.expect(result.rows[0][3] != null);
+    try std.testing.expectEqualStrings("text", result.rows[1][1].?);
 }
 
 test "sqlite in-memory round trip" {
