@@ -10,7 +10,7 @@ Set Height 700
 Set Padding 16
 Set Framerate 15
 Set TypingSpeed 1ms
-Set Theme "Catppuccin Mocha"
+Set Theme "Afterglow"
 
 Hide
 Type "mkdir -p .zig-cache/demo"
