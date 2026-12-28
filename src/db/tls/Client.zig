@@ -47,6 +47,10 @@ read_err: ?ReadError = null,
 tls_version: tls.ProtocolVersion,
 read_seq: u64,
 write_seq: u64,
+/// Set when a write/flush fails after encryption state may have advanced.
+/// Retrying with the same connection could reuse sequence numbers or duplicate
+/// plaintext, so further writes fail until a new Client is established.
+write_failed: bool = false,
 /// When this is true, the stream may still not be at the end because there
 /// may be data in the input buffer.
 received_close_notify: bool,
@@ -1055,6 +1059,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
 
 fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
     const c: *Client = @alignCast(@fieldParentPtr("writer", w));
+    if (c.write_failed) return error.WriteFailed;
     const output = c.output;
     const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
     var ciphertext_end: usize = 0;
@@ -1087,6 +1092,14 @@ fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize 
 
 fn flush(w: *Writer) Writer.Error!void {
     const c: *Client = @alignCast(@fieldParentPtr("writer", w));
+    if (c.write_failed) return error.WriteFailed;
+    flushRecords(c, w) catch |err| {
+        c.write_failed = true;
+        return err;
+    };
+}
+
+fn flushRecords(c: *Client, w: *Writer) Writer.Error!void {
     const output = c.output;
     var remaining = w.buffered();
     while (remaining.len > 0) {
@@ -2035,6 +2048,103 @@ test "TLS 1.3 flush writes full buffer without truncation and key_update replies
     var reply_pt: [6]u8 = undefined;
     try Chacha.decrypt(&reply_pt, reply_ct, reply_tag, reply_wire[0..5], reply_nonce, @splat(3));
     try std.testing.expectEqualSlices(u8, &.{ 0x18, 0x00, 0x00, 0x01, 0x00, 0x16 }, &reply_pt);
+}
+
+test "TLS flush failure is terminal and does not re-encrypt buffered plaintext" {
+    const FlakyOutput = struct {
+        buf: [min_buffer_len]u8 = undefined,
+        drained: [min_buffer_len * 4]u8 = undefined,
+        drained_len: usize = 0,
+        flush_failures: usize = 1,
+        flushes: usize = 0,
+        rebases: usize = 0,
+        writer: Writer = undefined,
+
+        const vtable: Writer.VTable = .{
+            .drain = flakyDrain,
+            .flush = flakyFlush,
+            .rebase = flakyRebase,
+        };
+
+        fn init(self: *@This()) void {
+            self.* = .{};
+            self.writer = .{ .vtable = &vtable, .buffer = &self.buf, .end = 0 };
+        }
+
+        fn flakyDrain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            _ = w;
+            _ = data;
+            _ = splat;
+            return error.WriteFailed;
+        }
+
+        fn flakyFlush(w: *Writer) Writer.Error!void {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            self.flushes += 1;
+            if (self.flush_failures > 0) {
+                self.flush_failures -= 1;
+                return error.WriteFailed;
+            }
+            @memcpy(self.drained[self.drained_len..][0..w.end], w.buffer[0..w.end]);
+            self.drained_len += w.end;
+            w.end = 0;
+        }
+
+        fn flakyRebase(w: *Writer, preserve: usize, capacity: usize) Writer.Error!void {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            _ = capacity;
+            self.rebases += 1;
+            // Retrying with the old implementation would discard pending
+            // ciphertext here and re-encrypt the buffered plaintext.
+            w.end = preserve;
+        }
+    };
+    var flaky: FlakyOutput = undefined;
+    flaky.init();
+
+    var empty_in: Reader = .fixed(&.{});
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var write_buf: [min_buffer_len * 2]u8 = undefined;
+    var client: Client = .{
+        .input = &empty_in,
+        .output = &flaky.writer,
+        .tls_version = .tls_1_3,
+        .read_seq = 0,
+        .write_seq = 0,
+        .application_cipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_3 = .{
+            .server_key = @splat(0),
+            .server_iv = @splat(0),
+            .client_secret = @splat(1),
+            .server_secret = @splat(2),
+            .client_key = @splat(3),
+            .client_iv = @splat(4),
+        } } },
+        .reader = .{ .vtable = &.{ .stream = stream, .readVec = readVec }, .buffer = &read_buf, .seek = 0, .end = 0 },
+        .writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = &write_buf, .end = write_buf.len },
+        .allow_truncation_attacks = false,
+        .received_close_notify = false,
+        .ssl_key_log = null,
+    };
+    @memset(&write_buf, 'A');
+
+    try std.testing.expectError(error.WriteFailed, client.writer.flush());
+    try std.testing.expect(client.write_failed);
+    try std.testing.expect(client.write_seq > 0);
+    try std.testing.expectEqual(@as(usize, 1), flaky.flushes);
+    try std.testing.expect(flaky.writer.buffered().len > 0);
+
+    const seq_after_failure = client.write_seq;
+    const plaintext_after_failure = client.writer.buffered().len;
+    const ciphertext_after_failure = flaky.writer.buffered().len;
+    try std.testing.expectError(error.WriteFailed, client.writer.flush());
+    try std.testing.expectError(error.WriteFailed, client.end());
+    try std.testing.expectError(error.WriteFailed, drain(&client.writer, &.{"x"}, 1));
+    try std.testing.expectEqual(seq_after_failure, client.write_seq);
+    try std.testing.expectEqual(plaintext_after_failure, client.writer.buffered().len);
+    try std.testing.expectEqual(ciphertext_after_failure, flaky.writer.buffered().len);
+    try std.testing.expectEqual(@as(usize, 1), flaky.flushes);
+    try std.testing.expectEqual(@as(usize, 0), flaky.rebases);
+    try std.testing.expectEqual(@as(usize, 0), flaky.drained_len);
 }
 
 test "readIndirect returns TlsRecordOverflow when unread buffer leaves no room" {

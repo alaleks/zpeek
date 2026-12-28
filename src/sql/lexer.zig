@@ -261,7 +261,16 @@ pub fn isBuiltin(word: []const u8) bool {
 /// WHERE clause (WHERE inside subqueries, strings or comments does not count).
 /// Such statements are refused so a table cannot be emptied by accident.
 pub fn hasDeleteWithoutWhere(src: []const u8, dialect: Dialect) bool {
+    if (dialect == .mysql) {
+        return hasDeleteWithoutWhereMode(src, dialect, false) or
+            hasDeleteWithoutWhereMode(src, dialect, true);
+    }
+    return hasDeleteWithoutWhereMode(src, dialect, false);
+}
+
+fn hasDeleteWithoutWhereMode(src: []const u8, dialect: Dialect, no_backslash_escapes: bool) bool {
     var it: Iterator = .initDialect(src, dialect);
+    it.mysql_no_backslash_escapes = no_backslash_escapes;
     var depth: usize = 0;
     var in_delete = false;
     var has_where = false;
@@ -294,7 +303,16 @@ pub fn hasDeleteWithoutWhere(src: []const u8, dialect: Dialect) bool {
 
 /// Confirm all UPDATE/DELETE statements: a WHERE clause does not bound their impact.
 pub fn dangerousStatement(src: []const u8, dialect: Dialect) ?[]const u8 {
+    if (dialect == .mysql) {
+        if (dangerousStatementMode(src, dialect, false)) |hit| return hit;
+        return dangerousStatementMode(src, dialect, true);
+    }
+    return dangerousStatementMode(src, dialect, false);
+}
+
+fn dangerousStatementMode(src: []const u8, dialect: Dialect, no_backslash_escapes: bool) ?[]const u8 {
     var it: Iterator = .initDialect(src, dialect);
+    it.mysql_no_backslash_escapes = no_backslash_escapes;
     while (it.next()) |t| switch (t.tag) {
         .keyword, .identifier => if (inList(&.{ "drop", "truncate", "update", "delete", "do", "call", "execute" }, t.text(src))) return t.text(src),
         .comment => if (dialect == .mysql and (std.mem.startsWith(u8, t.text(src), "/*!") or std.mem.startsWith(u8, t.text(src), "/*M!"))) return "executable comment",
@@ -346,7 +364,16 @@ pub fn isReadPragma(name: []const u8) bool {
 }
 
 fn restrictedViolation(src: []const u8, dialect: Dialect, allow_delete: bool) ?[]const u8 {
+    if (dialect == .mysql) {
+        if (restrictedViolationMode(src, dialect, allow_delete, false)) |hit| return hit;
+        return restrictedViolationMode(src, dialect, allow_delete, true);
+    }
+    return restrictedViolationMode(src, dialect, allow_delete, false);
+}
+
+fn restrictedViolationMode(src: []const u8, dialect: Dialect, allow_delete: bool, no_backslash_escapes: bool) ?[]const u8 {
     var it: Iterator = .initDialect(src, dialect);
+    it.mysql_no_backslash_escapes = no_backslash_escapes;
     var depth: usize = 0;
     var at_start = true;
     var in_pragma = false;
@@ -402,6 +429,19 @@ fn restrictedViolation(src: []const u8, dialect: Dialect, allow_delete: bool) ?[
         }
     }
     return null;
+}
+
+test "mysql safety checks cover both backslash escape modes" {
+    const inject = "select 'a\\'; drop table users";
+    try testing.expect(dangerousStatement(inject, .mysql) != null);
+    try testing.expect(readOnlyViolation(inject, .mysql) != null);
+    try testing.expect(readDeleteViolation(inject, .mysql) != null);
+    const hidden_delete = "select 'a\\'; delete from users";
+    try testing.expect(hasDeleteWithoutWhere(hidden_delete, .mysql));
+    try testing.expect(readOnlyViolation(hidden_delete, .mysql) != null);
+    const hidden_update = "select 'a\\'; update users set active = 0";
+    try testing.expect(dangerousStatement(hidden_update, .mysql) != null);
+    try testing.expect(readDeleteViolation(hidden_update, .mysql) != null);
 }
 
 test "read-delete allows row deletes but refuses schema changes and other writes" {
@@ -484,7 +524,6 @@ pub fn splitStatements(src: []const u8, dialect: Dialect, out: *std.ArrayList([]
     }
     var it: Iterator = .initDialect(src, dialect);
     var start: usize = 0;
-    const original_len = out.items.len;
     var has_code = false;
     var saw_create = false;
     var saw_compound_kind = false;
@@ -511,8 +550,8 @@ pub fn splitStatements(src: []const u8, dialect: Dialect, out: *std.ArrayList([]
             }
             if (saw_compound_kind and std.ascii.eqlIgnoreCase(word, "begin")) {
                 // Only the database parser can split compound routine bodies.
-                out.items.len = original_len;
-                try out.append(gpa, std.mem.trim(u8, src, " \t\r\n;"));
+                // Preserve statements already split before this one.
+                try out.append(gpa, std.mem.trim(u8, src[start..], " \t\r\n;"));
                 return;
             }
         }
@@ -529,9 +568,15 @@ test "splitting skips empty statements and preserves a later compound body" {
     try parts.append(testing.allocator, "previous");
     const sql = "select 1; create trigger x after insert on t begin select 2; select 3; end;";
     try splitStatements(sql, .sqlite, &parts, testing.allocator);
-    try testing.expectEqual(@as(usize, 2), parts.items.len);
+    try testing.expectEqual(@as(usize, 3), parts.items.len);
     try testing.expectEqualStrings("previous", parts.items[0]);
-    try testing.expectEqualStrings(sql[0 .. sql.len - 1], parts.items[1]);
+    try testing.expectEqualStrings("select 1", parts.items[1]);
+    try testing.expectEqualStrings("create trigger x after insert on t begin select 2; select 3; end", parts.items[2]);
+    parts.clearRetainingCapacity();
+    try splitStatements("select 1; create trigger x after insert on t begin select 2; end;", .sqlite, &parts, testing.allocator);
+    try testing.expectEqual(@as(usize, 2), parts.items.len);
+    try testing.expectEqualStrings("select 1", parts.items[0]);
+    try testing.expectEqualStrings("create trigger x after insert on t begin select 2; end", parts.items[1]);
     parts.clearRetainingCapacity();
     try splitStatements("; /* nothing */ ; -- end", .postgres, &parts, testing.allocator);
     try testing.expectEqual(@as(usize, 0), parts.items.len);

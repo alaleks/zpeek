@@ -31,6 +31,7 @@ const Pg = struct {
     backend_pid: u32 = 0,
     secret_key: u32 = 0,
     server_version: []const u8 = "",
+    server_version_old: std.ArrayList([]const u8) = .empty,
     err: db.ErrorText = .{},
     msg: std.ArrayList(u8) = .empty,
     broken: bool = false,
@@ -185,8 +186,14 @@ const Pg = struct {
         const value = it.next() orelse return;
         if (std.mem.eql(u8, name, "server_version")) {
             const short = if (std.mem.indexOfScalar(u8, value, ' ')) |sp| value[0..sp] else value;
-            if (self.server_version.len > 0) self.gpa.free(self.server_version);
-            self.server_version = self.gpa.dupe(u8, short) catch "";
+            const new_version = if (short.len > 0) self.gpa.dupe(u8, short) catch return else "";
+            if (self.server_version.len > 0) {
+                self.server_version_old.append(self.gpa, self.server_version) catch {
+                    if (new_version.len > 0) self.gpa.free(new_version);
+                    return;
+                };
+            }
+            self.server_version = new_version;
         }
     }
 
@@ -301,22 +308,7 @@ const Pg = struct {
                     for (values, 0..) |value, i| row.put(i, value);
                     try b.commitRow(row);
                 },
-                'C' => {
-                    const tag = std.mem.sliceTo(m, 0);
-                    b.result.status = try a.dupe(u8, tag);
-                    if (std.mem.lastIndexOfScalar(u8, tag, ' ')) |sp| {
-                        const verb_end = std.mem.indexOfScalar(u8, tag, ' ') orelse sp;
-                        const verb = tag[0..verb_end];
-                        const is_dml = for ([_][]const u8{ "INSERT", "UPDATE", "DELETE", "MERGE", "COPY" }) |v| {
-                            if (std.mem.eql(u8, verb, v)) break true;
-                        } else false;
-                        if (is_dml) b.result.affected_rows = std.fmt.parseInt(u64, tag[sp + 1 ..], 10) catch null;
-                    }
-                    if (b.result.columns.len > 0) {
-                        const rows = b.totalRows();
-                        b.result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ rows, if (b.result.truncated) "+" else "", if (rows == 1) "" else "s" });
-                    }
-                },
+                'C' => try applyCommandTag(a, &b.result, b.totalRows(), std.mem.sliceTo(m, 0)),
                 'I' => b.result.status = "empty query",
                 'E' => {
                     self.setServerError(m);
@@ -406,15 +398,39 @@ const Pg = struct {
         self.destroy();
     }
 
+    fn freeServerVersions(self: *Pg) void {
+        if (self.server_version.len > 0) self.gpa.free(self.server_version);
+        for (self.server_version_old.items) |v| self.gpa.free(v);
+        self.server_version_old.deinit(self.gpa);
+        self.server_version = "";
+        self.server_version_old = .empty;
+    }
+
     fn destroy(self: *Pg) void {
         self.err.deinit(self.gpa);
         self.msg.deinit(self.gpa);
-        if (self.server_version.len > 0) self.gpa.free(self.server_version);
+        self.freeServerVersions();
         self.gpa.free(self.host);
         if (self.unix_path) |p| self.gpa.free(p);
         self.gpa.destroy(self);
     }
 };
+
+fn applyCommandTag(a: Allocator, result: *db.Result, total_rows: usize, tag: []const u8) Allocator.Error!void {
+    if (std.mem.lastIndexOfScalar(u8, tag, ' ')) |sp| {
+        const verb_end = std.mem.indexOfScalar(u8, tag, ' ') orelse sp;
+        const verb = tag[0..verb_end];
+        const is_dml = for ([_][]const u8{ "INSERT", "UPDATE", "DELETE", "MERGE", "COPY" }) |v| {
+            if (std.mem.eql(u8, verb, v)) break true;
+        } else false;
+        if (is_dml) result.affected_rows = std.fmt.parseInt(u64, tag[sp + 1 ..], 10) catch null;
+    }
+    if (result.columns.len > 0) {
+        result.status = try std.fmt.allocPrint(a, "{d}{s} row{s}", .{ total_rows, if (result.truncated) "+" else "", if (total_rows == 1) "" else "s" });
+    } else {
+        result.status = try a.dupe(u8, tag);
+    }
+}
 
 fn isCancelError(m: []const u8) bool {
     var it = std.mem.splitScalar(u8, m, 0);
@@ -681,7 +697,8 @@ fn readFields(packet: Io.Reader, fields: []?[]const u8) !usize {
     var value_bytes: usize = 0;
     for (fields) |*field| {
         const len = try r.takeInt(i32, .big);
-        field.* = if (len < 0) null else try r.take(@intCast(len));
+        if (len < -1) return error.ProtocolError;
+        field.* = if (len == -1) null else try r.take(@intCast(len));
         if (field.*) |value| value_bytes +|= value.len;
     }
     return value_bytes;
@@ -693,6 +710,49 @@ test "read fields preserves nulls and rejects incomplete values" {
     try std.testing.expectEqualStrings("abc", fields[0].?);
     try std.testing.expect(fields[1] == null);
     try std.testing.expectError(error.EndOfStream, readFields(.fixed("\x03"), &fields));
+    try std.testing.expectError(error.ProtocolError, readFields(.fixed("\xff\xff\xff\xfe"), &fields));
+}
+
+test "postgres server_version updates keep previously returned slices valid" {
+    const a = std.testing.allocator;
+    var transport: Transport = undefined;
+    var pg: Pg = .{ .gpa = a, .io = std.testing.io, .t = &transport, .host = "", .port = 0, .unix_path = null };
+    defer pg.freeServerVersions();
+    pg.parameterStatus("server_version\x0016.4 (Debian)\x00");
+    const first = pg.server_version;
+    try std.testing.expectEqualStrings("16.4", first);
+    pg.parameterStatus("server_version\x0017.1\x00");
+    try std.testing.expectEqualStrings("16.4", first);
+    try std.testing.expectEqualStrings("17.1", pg.server_version);
+    try std.testing.expectEqual(@as(usize, 1), pg.server_version_old.items.len);
+    pg.parameterStatus("server_version\x0017.2\x00");
+    try std.testing.expectEqualStrings("16.4", first);
+    try std.testing.expectEqual(@as(usize, 2), pg.server_version_old.items.len);
+    try std.testing.expectEqualStrings("16.4", pg.server_version_old.items[0]);
+    try std.testing.expectEqualStrings("17.1", pg.server_version_old.items[1]);
+    try std.testing.expectEqualStrings("17.2", pg.server_version);
+}
+
+test "command tag parses affected rows before allocating and combines with row counts" {
+    const a = std.testing.allocator;
+    var result: db.Result = .{ .arena = std.heap.ArenaAllocator.init(a) };
+    defer result.deinit();
+    try applyCommandTag(result.arena.allocator(), &result, 0, "UPDATE 5");
+    try std.testing.expectEqualStrings("UPDATE 5", result.status);
+    try std.testing.expectEqual(@as(?u64, 5), result.affected_rows);
+
+    var row_result: db.Result = .{
+        .arena = std.heap.ArenaAllocator.init(a),
+        .columns = &.{"id"},
+    };
+    defer row_result.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    try applyCommandTag(failing.allocator(), &row_result, 2, "INSERT 0 3");
+    defer failing.allocator().free(row_result.status);
+    try std.testing.expectEqualStrings("2 rows", row_result.status);
+    try std.testing.expectEqual(@as(?u64, 3), row_result.affected_rows);
+    try std.testing.expectEqual(@as(usize, 1), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 fn receiveMessage(r: *Io.Reader, message: *std.ArrayList(u8), gpa: Allocator, skip_rows: bool) Pg.Error!u8 {

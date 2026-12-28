@@ -500,7 +500,7 @@ test "narrow result layout clips measured cells to the forced width" {
     try transcript.add(.{ .result = .{ .result = builder.finish(), .elapsed_ms = 0 } });
     const entry = transcript.entries.items[0];
     try ensureLayout(entry, 8);
-    try std.testing.expectEqualStrings("a", entry.layout[3][2].text);
+    try std.testing.expectEqualStrings("ab", entry.layout[3][2].text);
 }
 
 test "prune old transcript entries" {
@@ -1064,12 +1064,16 @@ fn layoutResult(
     const shown_rows = @min(r.rows.len, inline_rows);
     const ncols = r.columns.len;
     const avail: usize = @as(usize, width) -| 3;
+    // The hidden-column marker " …" takes two cells whenever more than one
+    // column exists; a single column can never be hidden.
+    const marker_width: usize = if (ncols > 1) 2 else 0;
+
     // Each column needs at least three screen cells; always keep the first.
-    const column_limit = @min(ncols, @max(1, (avail -| 1) / 3));
+    const column_limit = @min(ncols, @max(1, avail / 3));
     const widths = try a.alloc(usize, column_limit);
     const header = try a.alloc([]const u8, column_limit);
     const cells = try a.alloc(?render.Measured, try checkedCellCount(column_limit, shown_rows));
-    var used: usize = 1;
+    var used: usize = 0;
     var visible: usize = 0;
     for (r.columns[0..column_limit], 0..) |name, i| {
         header[i] = try render.singleLine(a, name); // names are never truncated
@@ -1080,13 +1084,15 @@ fn layoutResult(
             cells[ri * column_limit + i] = cell;
             widths[i] = @max(widths[i], if (cell) |c| c.width else render.null_text.len);
         }
-        if (used + widths[i] + 3 > avail) break;
+        const marker: usize = if (i + 1 < ncols) 2 else 0;
+        if (used + widths[i] + 3 + marker > avail) break;
         used += widths[i] + 3;
         visible += 1;
     }
     if (visible == 0) {
         visible = 1;
-        widths[0] = @max(avail -| 4, 1);
+        const fallback = avail -| marker_width -| 3;
+        widths[0] = if (marker_width > 0) fallback else @max(fallback, 1);
     }
     const hidden = ncols - visible;
 
@@ -1496,7 +1502,7 @@ fn ruleLine(a: Allocator, widths: []const usize, l: []const u8, m: []const u8, r
         for (0..w + 2) |_| try s.appendSlice(a, "─");
     }
     try s.appendSlice(a, r);
-    if (more) try s.appendSlice(a, " ");
+    if (more) try s.appendSlice(a, " …");
     return a.dupe(Segment, &.{.{ .text = s.items, .style = theme.border }});
 }
 
@@ -1675,4 +1681,67 @@ test "schema table mode highlights columns, wrapped index tables, constraints, a
         try std.testing.expect(saw_cascade);
         try std.testing.expect(saw_zero);
     }
+}
+
+test "inline table respects width budget and border length when columns are hidden" {
+    const a = std.testing.allocator;
+    const columns = [_][]const u8{ "first", "second", "third" };
+    const rows = [_][]const ?[]const u8{&.{ "abcdefghijklmnopqrstuvwxyz", "b", "c" }};
+    for ([_]u16{ 8, 12, 20, 21, 40 }) |width| {
+        var transcript = Transcript.init(a);
+        defer transcript.deinit();
+        try transcript.add(.{ .result = .{
+            .result = .{ .arena = .init(a), .columns = &columns, .rows = &rows },
+            .elapsed_ms = 4,
+        } });
+        const entry = transcript.entries.items[0];
+        try ensureLayout(entry, width);
+        try std.testing.expect(entry.layout.len > 0);
+
+        var data_width: ?usize = null;
+        var saw_border_marker = false;
+        var saw_data_marker = false;
+        for (entry.layout) |line| {
+            var line_width: usize = 0;
+            var has_marker = false;
+            var border = false;
+            var data = false;
+            var status = false;
+            for (line, 0..) |seg, i| {
+                line_width += render.displayWidth(seg.text);
+                if (std.mem.indexOf(u8, seg.text, "…") != null) has_marker = true;
+                if (i == 0) {
+                    border = std.mem.startsWith(u8, seg.text, "  ┌") or
+                        std.mem.startsWith(u8, seg.text, "  ├") or
+                        std.mem.startsWith(u8, seg.text, "  └─");
+                    data = std.mem.startsWith(u8, seg.text, "  │");
+                    status = std.mem.startsWith(u8, seg.text, "  └ ");
+                }
+            }
+            if (!status) try std.testing.expect(line_width <= width);
+            if (border) {
+                if (has_marker) saw_border_marker = true;
+                if (data_width) |dw| try std.testing.expectEqual(dw, line_width);
+            } else if (data) {
+                if (data_width) |dw| try std.testing.expectEqual(dw, line_width) else data_width = line_width;
+                if (has_marker) saw_data_marker = true;
+            }
+        }
+        try std.testing.expect(data_width != null);
+        try std.testing.expect(saw_border_marker);
+        try std.testing.expect(saw_data_marker);
+    }
+}
+
+test "inline table fits both columns exactly" {
+    const a = std.testing.allocator;
+    var t = Transcript.init(a);
+    defer t.deinit();
+    try t.add(.{ .result = .{
+        .result = .{ .arena = .init(a), .columns = &.{ "a", "b" }, .rows = &.{&.{ "1", "2" }} },
+        .elapsed_ms = 0,
+    } });
+    const entry = t.entries.items[0];
+    try ensureLayout(entry, 11);
+    try std.testing.expectEqualStrings("  ┌───┬───┐", entry.layout[0][0].text);
 }

@@ -117,12 +117,23 @@ pub const ResultBuilder = struct {
         _ = b.result.arena.reset(.free_all);
         _ = b.batch_arena.reset(.free_all);
         b.rows.clearRetainingCapacity();
+        b.fields.clearRetainingCapacity();
         const gpa = b.gpa;
         const arena = b.result.arena;
         const batch_arena = b.batch_arena;
         const rows = b.rows;
+        const fields = b.fields;
         const stream = b.stream;
-        b.* = .{ .gpa = gpa, .result = .{ .arena = arena }, .batch_arena = batch_arena, .rows = rows, .stream = stream };
+        const stream_failed = b.stream_failed;
+        b.* = .{
+            .gpa = gpa,
+            .result = .{ .arena = arena },
+            .batch_arena = batch_arena,
+            .rows = rows,
+            .fields = fields,
+            .stream = stream,
+            .stream_failed = stream_failed,
+        };
     }
 
     pub fn totalRows(b: *const ResultBuilder) usize {
@@ -159,7 +170,7 @@ pub const ResultBuilder = struct {
         if (b.stream != null) try b.flushStream();
         std.debug.assert(b.rows.items.len == 0);
         b.result.columns = names;
-        if (b.stream) |s| if (names.len > 0) s.on_batch(s.ctx, names, &.{}) catch |err| {
+        if (b.stream) |s| if (names.len > 0 and !b.stream_failed) s.on_batch(s.ctx, names, &.{}) catch |err| {
             b.stream_failed = true;
             return err;
         };
@@ -178,13 +189,22 @@ pub const ResultBuilder = struct {
 
     pub fn flushStream(b: *ResultBuilder) (Allocator.Error || error{StreamStopped})!void {
         const s = b.stream orelse return;
+        if (b.stream_failed) {
+            b.discardStreamBatch();
+            return;
+        }
         if (b.rows.items.len > 0) {
             s.on_batch(s.ctx, b.result.columns, b.rows.items) catch |err| {
                 b.stream_failed = true;
+                b.discardStreamBatch();
                 return err;
             };
             b.batches_sent += 1;
         }
+        b.discardStreamBatch();
+    }
+
+    fn discardStreamBatch(b: *ResultBuilder) void {
         b.rows.clearRetainingCapacity();
         _ = b.batch_arena.reset(.retain_capacity);
         b.row_chunk = &.{};
@@ -295,13 +315,41 @@ test "stream_failed marks failed callbacks so cleanup does not replay them" {
         }
     };
     var failing: Failing = .{};
-    var b = ResultBuilder.init(std.testing.allocator);
-    defer b.deinit();
-    b.stream = .{ .ctx = &failing, .on_batch = Failing.onBatch };
-    try std.testing.expectError(error.StreamStopped, b.setColumns(&.{"id"}));
-    try std.testing.expect(b.stream_failed);
-    if (!b.stream_failed) try b.flushStream();
+    var result = blk: {
+        var b = ResultBuilder.init(std.testing.allocator);
+        errdefer b.deinit();
+        b.stream = .{ .ctx = &failing, .on_batch = Failing.onBatch };
+        try std.testing.expectError(error.StreamStopped, b.setColumns(&.{"id"}));
+        try std.testing.expect(b.stream_failed);
+        // Pending rows must never reach a failed callback, including after reset/flush.
+        var row = (try b.allocRow(1, 1, .{})).?;
+        row.put(0, "x");
+        try b.commitRow(row);
+        try b.resetResult();
+        var later = (try b.allocRow(1, 1, .{})).?;
+        later.put(0, "y");
+        try b.commitRow(later);
+        try b.flushStream();
+        break :blk try b.finishQuery();
+    };
+    defer result.deinit();
     try std.testing.expectEqual(@as(usize, 1), failing.calls);
+}
+
+test "resetResult preserves scratch field capacity across results" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var b = ResultBuilder.init(failing.allocator());
+    defer b.deinit();
+    try b.setColumns(&.{"id"});
+    const fields = try b.scratchFields(8);
+    fields[0] = "value";
+    const fields_ptr = fields.ptr;
+    try b.resetResult();
+    failing.fail_index = failing.alloc_index;
+    const reused = try b.scratchFields(8);
+    try std.testing.expectEqual(@as(usize, 8), reused.len);
+    try std.testing.expectEqual(fields_ptr, reused.ptr);
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 test "row chunks bound backing allocations and preserve earlier values" {

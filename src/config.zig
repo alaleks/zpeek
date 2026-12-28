@@ -223,7 +223,7 @@ fn entryParams(arena: Allocator, env: *const std.process.Environ.Map, t: *const 
         params.access = access;
     }
     if (try getString(t, "sslmode")) |v| {
-        params.ssl = conninfo.SslMode.fromName(v) orelse return error.InvalidField;
+        params.ssl = conninfo.SslMode.fromName(v) orelse return error.InvalidSslMode;
     }
 
     if (params.kind == .sqlite) params.database = try expandHome(arena, env, params.database);
@@ -549,6 +549,8 @@ test "config errors" {
     try testing.expectError(error.InvalidConfig, parse(a, &env, "c", "default = \"nope\"\n", &diag));
     try testing.expectError(error.InvalidConfig, parse(a, &env, "c", "[connections.x]\nurl = \"postgres://h/db\"\ncolor = \"green\"\n", &diag));
     try testing.expectError(error.InvalidConfig, parse(a, &env, "c", "[connections.x]\nurl = \"postgres://h/db\"\nread_only = \"yes\"\n", &diag));
+    try testing.expectError(error.InvalidConfig, parse(a, &env, "c", "[connections.x]\nurl = \"postgres://h/db\"\nsslmode = \"bogus\"\n", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "invalid sslmode") != null);
 }
 
 test "password_env overrides URL and explicit password even when absent" {

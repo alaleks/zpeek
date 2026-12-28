@@ -146,11 +146,7 @@ const My = struct {
         const plugin_name = plugin_buf[0..@min(plugin.len, plugin_buf.len)];
         @memcpy(plugin_name, plugin[0..plugin_name.len]);
 
-        var caps: u32 = Cap.long_password | Cap.long_flag | Cap.protocol_41 | Cap.transactions |
-            Cap.secure_connection | Cap.multi_statements | Cap.multi_results | Cap.plugin_auth |
-            Cap.plugin_auth_lenenc;
-        if (params.database.len > 0) caps |= Cap.connect_with_db;
-        caps &= server_caps | Cap.connect_with_db;
+        var caps = clientCaps(server_caps, params.database.len > 0);
 
         const want_tls = params.ssl != .disable and self.t.isTls() == false and !isUnixHost(host);
         if (want_tls and server_caps & Cap.ssl != 0) {
@@ -199,6 +195,11 @@ const My = struct {
         try self.authLoop(params.password, plugin_name, &nonce);
     }
 
+    fn writeCleartextPassword(self: *My, password: []const u8) Error!void {
+        try writeCleartextPacket(self.t.writer(), &self.seq, password);
+        try self.t.flush();
+    }
+
     fn authLoop(self: *My, password: []const u8, initial_plugin: []const u8, initial_nonce: *const [20]u8) (Error || error{ AuthFailed, ServerError })!void {
         var plugin_buf: [64]u8 = undefined;
         var plugin: []const u8 = initial_plugin;
@@ -229,9 +230,7 @@ const My = struct {
                             self.err.set(self.gpa, "authentication plugin 'mysql_clear_password' requires TLS", .{});
                             return error.AuthFailed;
                         }
-                        const cleartext = try std.mem.concat(self.gpa, u8, &.{ password, "\x00" });
-                        defer self.gpa.free(cleartext);
-                        try self.writePacket(cleartext);
+                        try self.writeCleartextPassword(password);
                     } else if (isKnownPlugin(plugin)) {
                         try self.writePacket(scramble(plugin, password, &nonce, &auth_buf));
                     } else {
@@ -244,15 +243,12 @@ const My = struct {
                     if (p.len >= 2 and p[1] == 0x04) {
                         // full authentication
                         if (self.t.isTls()) {
-                            const cleartext = try std.mem.concat(self.gpa, u8, &.{ password, "\x00" });
-                            defer self.gpa.free(cleartext);
-                            try self.writePacket(cleartext);
+                            try self.writeCleartextPassword(password);
                         } else {
                             try self.writePacket(&.{0x02}); // request public key
                             const key_packet = try self.readPacket();
                             if (key_packet.len < 2 or key_packet[0] != 0x01) return error.ProtocolError;
-                            const pem = try self.gpa.dupe(u8, key_packet[1..]);
-                            defer self.gpa.free(pem);
+                            const pem = key_packet[1..];
                             const encrypted = rsaEncryptPassword(self.gpa, self.io, pem, password, &nonce) catch |e| switch (e) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => {
@@ -436,6 +432,18 @@ const My = struct {
     }
 };
 
+fn clientCaps(server_caps: u32, has_database: bool) u32 {
+    var caps: u32 = Cap.long_password | Cap.long_flag | Cap.protocol_41 | Cap.transactions |
+        Cap.secure_connection | Cap.multi_statements | Cap.multi_results | Cap.plugin_auth |
+        Cap.plugin_auth_lenenc;
+    if (has_database) caps |= Cap.connect_with_db;
+    return caps & server_caps;
+}
+
+fn writeCleartextPacket(w: *Io.Writer, seq: *u8, password: []const u8) (Io.Writer.Error || error{StreamTooLong})!void {
+    try writePacketParts(w, seq, &.{ password, "\x00" });
+}
+
 fn writePacketParts(w: *Io.Writer, seq: *u8, parts: []const []const u8) (Io.Writer.Error || error{StreamTooLong})!void {
     var length: usize = 0;
     for (parts) |part| length = std.math.add(usize, length, part.len) catch return error.StreamTooLong;
@@ -461,6 +469,24 @@ fn writePacketParts(w: *Io.Writer, seq: *u8, parts: []const []const u8) (Io.Writ
         length -= chunk_len;
         if (chunk_len < 0xFFFFFF) break;
     }
+}
+
+test "client capability flags honor server support and database selection" {
+    try std.testing.expectEqual(@as(u32, 0), clientCaps(0, true));
+    try std.testing.expectEqual(@as(u32, 0), clientCaps(Cap.connect_with_db, false));
+    try std.testing.expectEqual(Cap.connect_with_db, clientCaps(Cap.connect_with_db, true));
+    const server = Cap.long_password | Cap.protocol_41 | Cap.connect_with_db;
+    try std.testing.expectEqual(Cap.connect_with_db, clientCaps(server, true) & Cap.connect_with_db);
+    try std.testing.expectEqual(@as(u32, 0), clientCaps(server, false) & Cap.connect_with_db);
+}
+
+test "cleartext password packet writes password and terminator directly" {
+    var buffer: [64]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buffer);
+    var seq: u8 = 2;
+    try writeCleartextPacket(&writer, &seq, "secret");
+    try std.testing.expectEqualSlices(u8, "\x07\x00\x00\x02secret\x00", writer.buffered());
+    try std.testing.expectEqual(@as(u8, 3), seq);
 }
 
 test "packet parts share one header and empty packets preserve sequence numbers" {

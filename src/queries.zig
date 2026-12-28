@@ -82,11 +82,11 @@ pub fn list(arena: Allocator, io: Io, dir_path: []const u8, include_sql: bool) !
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".sql")) continue;
         const name = entry.name[0 .. entry.name.len - ".sql".len];
         if (!validName(name)) continue;
-        const owned = try arena.dupe(u8, name);
         const data = if (include_sql) dir.readFileAlloc(io, entry.name, arena, .limited(max_size)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => "",
+            error.FileNotFound => continue,
+            else => return err,
         } else "";
+        const owned = try arena.dupe(u8, name);
         const sql = std.mem.trim(u8, data, " \t\r\n");
         try out.append(arena, .{ .name = owned, .preview = previewLine(sql), .sql = sql });
     }
@@ -117,6 +117,29 @@ test "query directory follows relative config paths" {
     defer arena.deinit();
     try std.testing.expectEqualStrings(try std.fs.path.join(arena.allocator(), &.{ ".", "queries" }), (try dirPath(arena.allocator(), "config.toml")).?);
     try std.testing.expect(try dirPath(arena.allocator(), "") == null);
+}
+
+test "saved queries propagate read errors instead of hiding them" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "queries" });
+    const io = std.testing.io;
+    try save(io, dir, "ok", "select 1;", false);
+    var file = try std.Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ dir, "too_big.sql" }), .{});
+    defer file.close(io);
+    var chunk: [4096]u8 = undefined;
+    @memset(&chunk, 'x');
+    var written: usize = 0;
+    while (written <= max_size) : (written += chunk.len) {
+        try file.writeStreamingAll(io, &chunk);
+    }
+    try std.testing.expectError(error.StreamTooLong, list(a, io, dir, true));
+    const names = try list(a, io, dir, false);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
 }
 
 test "saved queries round trip through files" {

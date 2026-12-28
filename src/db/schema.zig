@@ -309,6 +309,10 @@ pub fn describeSql(a: Allocator, kind: Kind, table: []const u8) Allocator.Error!
 /// `database = … and <name_column> = …` for an optionally qualified ClickHouse table.
 fn chWhere(a: Allocator, table: []const u8, name_column: []const u8) Allocator.Error![]const u8 {
     const parts = try unescapeName(a, table);
+    return chWhereParts(a, parts, name_column);
+}
+
+fn chWhereParts(a: Allocator, parts: Name, name_column: []const u8) Allocator.Error![]const u8 {
     const db_expr = if (parts.schema) |s| try quoteLiteral(a, .clickhouse, s) else "currentDatabase()";
     return std.fmt.allocPrint(a, "database = {s} and {s} = {s}", .{ db_expr, name_column, try quoteLiteral(a, .clickhouse, parts.name) });
 }
@@ -382,14 +386,17 @@ pub fn definitionSql(a: Allocator, kind: Kind, name: []const u8) Allocator.Error
                 \\where type in ('view', 'trigger') and name = {s} and sql is not null
             , .{ catalog, try quoteLiteral(a, kind, parts.name) });
         },
-        .clickhouse => return std.fmt.allocPrint(a,
-            \\select 'view' as kind, name,
-            \\  create_table_query as definition
-            \\from system.tables where {[w]s} and engine in ('View', 'MaterializedView', 'LiveView')
-            \\union all
-            \\select 'function', name, create_query from system.functions
-            \\where origin = 'SQLUserDefined' and name = {[n]s}
-        , .{ .w = try chWhere(a, name, "name"), .n = try quoteLiteral(a, kind, (try unescapeName(a, name)).name) }),
+        .clickhouse => {
+            const parts = try unescapeName(a, name);
+            return std.fmt.allocPrint(a,
+                \\select 'view' as kind, name,
+                \\  create_table_query as definition
+                \\from system.tables where {[w]s} and engine in ('View', 'MaterializedView', 'LiveView')
+                \\union all
+                \\select 'function', name, create_query from system.functions
+                \\where origin = 'SQLUserDefined' and name = {[n]s}
+            , .{ .w = try chWhereParts(a, parts, "name"), .n = try quoteLiteral(a, kind, parts.name) });
+        },
     }
 }
 
@@ -423,40 +430,49 @@ pub fn definitionSqlForOid(a: Allocator, obj: Object, oid_text: []const u8) (All
 }
 
 pub fn definitionSqlForObject(a: Allocator, kind: Kind, obj: Object, name: []const u8, selected_kind: []const u8) Allocator.Error![]const u8 {
-    const parts = try unescapeName(a, name);
-    const lit = try quoteLiteral(a, kind, parts.name);
-    const mysql_schema = if (parts.schema) |s| try quoteLiteral(a, kind, s) else "database()";
     return switch (kind) {
         .postgres => definitionSql(a, kind, name),
-        .sqlite => std.fmt.allocPrint(
-            a,
-            "select type as kind, name, sql as definition from sqlite_schema where type = '{s}' and name = {s} and sql is not null",
-            .{ if (obj == .triggers) @as([]const u8, "trigger") else "view", lit },
-        ),
+        .sqlite => {
+            const parts = try unescapeName(a, name);
+            const lit = try quoteLiteral(a, kind, parts.name);
+            return std.fmt.allocPrint(
+                a,
+                "select type as kind, name, sql as definition from sqlite_schema where type = '{s}' and name = {s} and sql is not null",
+                .{ if (obj == .triggers) @as([]const u8, "trigger") else "view", lit },
+            );
+        },
         .mysql => switch (obj) {
-            .views => std.fmt.allocPrint(a,
-                \\select 'view' as kind, table_name as name,
-                \\  concat('CREATE VIEW ', table_name, ' AS\n', view_definition) as definition
-                \\from information_schema.views where table_schema = {s} and table_name = {s}
-            , .{ mysql_schema, lit }),
-            .functions => std.fmt.allocPrint(a,
-                \\select lower(r.routine_type) as kind, r.routine_name as name,
-                \\  concat('CREATE ', r.routine_type, ' ', r.routine_name, '(',
-                \\    coalesce((select group_concat(concat_ws(' ', p.parameter_mode, p.parameter_name, p.dtd_identifier)
-                \\       order by p.ordinal_position separator ', ')
-                \\     from information_schema.parameters p
-                \\     where p.specific_schema = r.routine_schema and p.specific_name = r.specific_name
-                \\       and p.ordinal_position > 0), ''), ')',
-                \\    if(r.routine_type = 'FUNCTION', concat(' RETURNS ', r.dtd_identifier), ''), '\n', r.routine_definition) as definition
-                \\from information_schema.routines r where r.routine_schema = {s} and r.routine_name = {s}
-                \\  and lower(r.routine_type) = {s}
-            , .{ mysql_schema, lit, try quoteLiteral(a, kind, selected_kind) }),
-            .triggers => std.fmt.allocPrint(a,
-                \\select 'trigger' as kind, trigger_name as name,
-                \\  concat('CREATE TRIGGER ', trigger_name, ' ', action_timing, ' ', event_manipulation, ' ON ',
-                \\    event_object_table, ' FOR EACH ROW\n', action_statement) as definition
-                \\from information_schema.triggers where trigger_schema = {s} and trigger_name = {s}
-            , .{ mysql_schema, lit }),
+            .views, .functions, .triggers => blk: {
+                const parts = try unescapeName(a, name);
+                const lit = try quoteLiteral(a, kind, parts.name);
+                const mysql_schema = if (parts.schema) |s| try quoteLiteral(a, kind, s) else "database()";
+                break :blk switch (obj) {
+                    .views => std.fmt.allocPrint(a,
+                        \\select 'view' as kind, table_name as name,
+                        \\  concat('CREATE VIEW ', table_name, ' AS\n', view_definition) as definition
+                        \\from information_schema.views where table_schema = {s} and table_name = {s}
+                    , .{ mysql_schema, lit }),
+                    .functions => std.fmt.allocPrint(a,
+                        \\select lower(r.routine_type) as kind, r.routine_name as name,
+                        \\  concat('CREATE ', r.routine_type, ' ', r.routine_name, '(',
+                        \\    coalesce((select group_concat(concat_ws(' ', p.parameter_mode, p.parameter_name, p.dtd_identifier)
+                        \\       order by p.ordinal_position separator ', ')
+                        \\     from information_schema.parameters p
+                        \\     where p.specific_schema = r.routine_schema and p.specific_name = r.specific_name
+                        \\       and p.ordinal_position > 0), ''), ')',
+                        \\    if(r.routine_type = 'FUNCTION', concat(' RETURNS ', r.dtd_identifier), ''), '\n', r.routine_definition) as definition
+                        \\from information_schema.routines r where r.routine_schema = {s} and r.routine_name = {s}
+                        \\  and lower(r.routine_type) = {s}
+                    , .{ mysql_schema, lit, try quoteLiteral(a, kind, selected_kind) }),
+                    .triggers => std.fmt.allocPrint(a,
+                        \\select 'trigger' as kind, trigger_name as name,
+                        \\  concat('CREATE TRIGGER ', trigger_name, ' ', action_timing, ' ', event_manipulation, ' ON ',
+                        \\    event_object_table, ' FOR EACH ROW\n', action_statement) as definition
+                        \\from information_schema.triggers where trigger_schema = {s} and trigger_name = {s}
+                    , .{ mysql_schema, lit }),
+                    else => unreachable,
+                };
+            },
             else => definitionSql(a, kind, name),
         },
         .clickhouse => switch (obj) {
@@ -464,10 +480,14 @@ pub fn definitionSqlForObject(a: Allocator, kind: Kind, obj: Object, name: []con
                 \\select 'view' as kind, name, create_table_query as definition
                 \\from system.tables where {s} and engine in ('View', 'MaterializedView', 'LiveView')
             , .{try chWhere(a, name, "name")}),
-            .functions => std.fmt.allocPrint(a,
-                \\select 'function' as kind, name, create_query as definition
-                \\from system.functions where origin = 'SQLUserDefined' and name = {s}
-            , .{lit}),
+            .functions => blk: {
+                const parts = try unescapeName(a, name);
+                const lit = try quoteLiteral(a, kind, parts.name);
+                break :blk std.fmt.allocPrint(a,
+                    \\select 'function' as kind, name, create_query as definition
+                    \\from system.functions where origin = 'SQLUserDefined' and name = {s}
+                , .{lit});
+            },
             else => definitionSql(a, kind, name),
         },
     };
@@ -748,11 +768,19 @@ pub fn updateCellSql(a: Allocator, kind: Kind, table: []const u8, column: []cons
 }
 
 fn hexLiteral(a: Allocator, value: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "X'");
-    for (value) |byte| try out.print(a, "{x:0>2}", .{byte});
-    try out.append(a, '\'');
-    return out.items;
+    const digits = "0123456789abcdef";
+    const hex_len = std.math.mul(usize, value.len, 2) catch return error.OutOfMemory;
+    const out = try a.alloc(u8, std.math.add(usize, hex_len, 3) catch return error.OutOfMemory);
+    out[0] = 'X';
+    out[1] = '\'';
+    var pos: usize = 2;
+    for (value) |byte| {
+        out[pos] = digits[byte >> 4];
+        out[pos + 1] = digits[byte & 0x0f];
+        pos += 2;
+    }
+    out[pos] = '\'';
+    return out;
 }
 
 fn updateLiteral(a: Allocator, kind: Kind, value: []const u8) Allocator.Error![]const u8 {
@@ -761,16 +789,6 @@ fn updateLiteral(a: Allocator, kind: Kind, value: []const u8) Allocator.Error![]
         return std.fmt.allocPrint(a, "CONVERT({s} USING utf8mb4)", .{try hexLiteral(a, value)});
     if (kind == .sqlite and std.mem.indexOfScalar(u8, value, 0) != null)
         return std.fmt.allocPrint(a, "CAST({s} AS TEXT)", .{try hexLiteral(a, value)});
-    if (kind == .postgres and std.mem.indexOfScalar(u8, value, '\\') != null) {
-        var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(a, "E'");
-        for (value) |byte| {
-            if (byte == '\'' or byte == '\\') try out.append(a, byte);
-            try out.append(a, byte);
-        }
-        try out.append(a, '\'');
-        return out.items;
-    }
     return quoteLiteral(a, kind, value);
 }
 
@@ -875,12 +893,17 @@ pub fn quoteIdent(a: Allocator, kind: Kind, ident: []const u8) Allocator.Error![
 }
 
 pub fn quoteLiteral(a: Allocator, kind: Kind, s: []const u8) Allocator.Error![]const u8 {
+    // Escape backslashes for dialects where they extend string literals, and
+    // use PostgreSQL's E'' form so the result is independent of
+    // standard_conforming_strings.
+    const escape_backslash = kind == .mysql or kind == .clickhouse or
+        (kind == .postgres and std.mem.indexOfScalar(u8, s, '\\') != null);
     var out: std.ArrayList(u8) = .empty;
+    if (kind == .postgres and escape_backslash) try out.append(a, 'E');
     try out.append(a, '\'');
     for (s) |c| {
         if (c == '\'') try out.append(a, '\'');
-        // MySQL and ClickHouse treat backslash as an escape inside literals.
-        if (c == '\\' and (kind == .mysql or kind == .clickhouse)) try out.append(a, '\\');
+        if (c == '\\' and escape_backslash) try out.append(a, '\\');
         try out.append(a, c);
     }
     try out.append(a, '\'');
@@ -941,6 +964,16 @@ test "quoting" {
     try testing.expectEqualStrings("\"public\".\"Us\"\"ers\"", try quoteName(a, .postgres, "public.Us\"ers"));
     try testing.expectEqualStrings("`my.table`", try quoteName(a, .mysql, "`my.table`"));
     try testing.expectEqualStrings("'it''s'", try quoteLiteral(a, .postgres, "it's"));
+    try testing.expectEqualStrings("E'\\\\''; DROP TABLE x; --'", try quoteLiteral(a, .postgres, "\\'; DROP TABLE x; --"));
+    try testing.expectEqualStrings("'\\''; DROP TABLE x; --'", try quoteLiteral(a, .sqlite, "\\'; DROP TABLE x; --"));
+    const injected_delete = try deleteRowSql(a, .postgres, "t", &.{"name"}, &.{"\\'; DROP TABLE x; --"});
+    try testing.expect(std.mem.indexOf(u8, injected_delete, "= E'\\\\''; DROP TABLE x; --'") != null);
+    try testing.expectEqualStrings("X'00abff'", try hexLiteral(a, &.{ 0x00, 0xab, 0xff }));
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    const hex = try hexLiteral(failing.allocator(), &.{ 0x00, 0xab, 0xff });
+    defer failing.allocator().free(hex);
+    try testing.expectEqualStrings("X'00abff'", hex);
+    try testing.expectEqual(@as(usize, 1), failing.allocations);
     try testing.expectEqualStrings(
         "select * from \"t\" where id > 3 order by \"name\" desc limit 100 offset 200",
         try browseSql(a, .sqlite, "t", "id > 3", .{ .column = "name", .descending = true }, 100, 200),
@@ -971,6 +1004,12 @@ test "selected definition filters object kind" {
     try testing.expect(std.mem.indexOf(u8, clickhouse, "engine in ('View', 'MaterializedView', 'LiveView')") != null);
     const general_clickhouse = try definitionSql(a, .clickhouse, "report");
     try testing.expect(std.mem.indexOf(u8, general_clickhouse, "engine in ('View', 'MaterializedView', 'LiveView')") != null);
+    const quoted_clickhouse = try definitionSql(a, .clickhouse, "`a.b`");
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, quoted_clickhouse, "name = 'a.b'"));
+    try testing.expect(std.mem.indexOf(u8, quoted_clickhouse, "database = currentDatabase() and name = 'a.b'") != null);
+    const schema_clickhouse = try definitionSql(a, .clickhouse, "`my-db`.`a.b`");
+    try testing.expect(std.mem.indexOf(u8, schema_clickhouse, "database = 'my-db' and name = 'a.b'") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, schema_clickhouse, "name = 'a.b'"));
     const trigger = try definitionSql(a, .postgres, "public.audit_orders");
     try testing.expect(std.mem.indexOf(u8, trigger, "pg_get_functiondef(t.tgfoid)") != null);
 }

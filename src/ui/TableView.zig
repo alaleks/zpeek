@@ -364,9 +364,14 @@ fn computeWidths(tv: *TableView) Allocator.Error!void {
 }
 
 fn rebuildVisible(tv: *TableView) Allocator.Error!void {
+    try tv.visible.ensureTotalCapacity(tv.gpa, tv.hidden.items.len);
+    tv.rebuildVisibleAssumeCapacity();
+}
+
+fn rebuildVisibleAssumeCapacity(tv: *TableView) void {
     tv.visible.clearRetainingCapacity();
     for (tv.hidden.items, 0..) |h, i| {
-        if (!h) try tv.visible.append(tv.gpa, i);
+        if (!h) tv.visible.appendAssumeCapacity(i);
     }
     tv.col = @min(tv.col, tv.visible.items.len -| 1);
     tv.left = @min(tv.left, tv.col);
@@ -393,9 +398,11 @@ fn hiddenCount(tv: *const TableView) usize {
 /// Hides or shows column `ci`, keeping at least one column visible.
 fn toggleColumn(tv: *TableView, ci: usize) Allocator.Error!?[]const u8 {
     if (!tv.hidden.items[ci] and tv.visible.items.len <= 1) return "at least one column must stay visible";
+    const showing = tv.hidden.items[ci];
+    if (showing) try tv.visible.ensureTotalCapacity(tv.gpa, tv.hidden.items.len);
     const cursor_col = tv.curCol();
     tv.hidden.items[ci] = !tv.hidden.items[ci];
-    try tv.rebuildVisible();
+    tv.rebuildVisibleAssumeCapacity();
     // Keep the cursor on the same column, or the nearest one after it.
     for (tv.visible.items, 0..) |v, pos| {
         if (v >= cursor_col) {
@@ -881,8 +888,9 @@ fn handleChooserKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
     } else if (key.matches(vaxis.Key.enter, .{})) {
         const selected = ch.sel;
         if (tv.hidden.items[selected]) {
+            try tv.visible.ensureTotalCapacity(tv.gpa, tv.hidden.items.len);
             tv.hidden.items[selected] = false;
-            try tv.rebuildVisible();
+            tv.rebuildVisibleAssumeCapacity();
         }
         for (tv.visible.items, 0..) |ci, i| {
             if (ci == selected) {
@@ -904,13 +912,15 @@ fn handleChooserKey(tv: *TableView, key: vaxis.Key) Allocator.Error!Action {
         if (try tv.toggleColumn(ch.sel)) |msg| return .{ .notice = msg };
     } else if (key.matches('a', .{})) {
         // show all
+        try tv.visible.ensureTotalCapacity(tv.gpa, tv.hidden.items.len);
         @memset(tv.hidden.items, false);
-        try tv.rebuildVisible();
+        tv.rebuildVisibleAssumeCapacity();
     } else if (key.matches('o', .{})) {
         // only this column
+        try tv.visible.ensureTotalCapacity(tv.gpa, 1);
         @memset(tv.hidden.items, true);
         tv.hidden.items[ch.sel] = false;
-        try tv.rebuildVisible();
+        tv.rebuildVisibleAssumeCapacity();
         tv.col = 0;
         tv.left = 0;
     }
@@ -1692,9 +1702,11 @@ fn nextPage(tv: *TableView) Allocator.Error!Action {
         const next = tv.spool_offset + tv.result.rows.len;
         if (next >= spool.count()) return .{ .notice = "last page" };
         if (next % spool_page_rows != 0 or tv.spool_history.items.len > 0) {
-            try tv.spool_history.append(tv.gpa, tv.spool_offset);
-            errdefer _ = tv.spool_history.pop();
-            return tv.loadSpoolPage(next, false);
+            try tv.spool_history.ensureUnusedCapacity(tv.gpa, 1);
+            const previous = tv.spool_offset;
+            const action = try tv.loadSpoolPage(next, false);
+            if (action == .none) tv.spool_history.appendAssumeCapacity(previous);
+            return action;
         }
         return tv.loadSpoolPage(next, false);
     }
@@ -2511,6 +2523,86 @@ test "filter completion respects dialect comments and browse rollback restores f
     try std.testing.expectEqual(@as(usize, 51), tv.browse.?.offset);
     tv.revertPendingBrowse();
     try std.testing.expectEqual(@as(usize, 50), tv.browse.?.offset);
+}
+
+test "corrupt spool page does not leave phantom page history" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spool = try Spool.create(a, std.testing.io, .{ .spill_dir = tmp.dir, .memory_bytes = 1024 * 1024, .page_rows = 64 });
+    defer spool.release();
+    try spool.setColumns(&.{"id"});
+    var id_buf: [24]u8 = undefined;
+    for (0..1500) |i| {
+        const id_text = std.fmt.bufPrint(&id_buf, "{d}", .{i}) catch unreachable;
+        try spool.append(&.{&.{id_text}});
+    }
+    const tv = try TableView.initSpool(a, spool, "Result", "", null);
+    defer tv.deinit();
+    try std.testing.expectEqual(@as(usize, spool_page_rows), tv.result.rows.len);
+    tv.spool_offset = 300;
+    // The next page starts at row 1300, which lives in the page starting at row 1280.
+    const page = &spool.pages.items[20];
+    const data = page.data orelse return error.TestUnexpectedResult;
+    @memset(data[0..@min(data.len, 9)], 0xff);
+    const action = try tv.nextPage();
+    try std.testing.expectEqualStrings("cannot read the spooled rows", action.notice);
+    try std.testing.expectEqual(@as(usize, 0), tv.spool_history.items.len);
+    try std.testing.expectEqual(@as(u64, 300), tv.spool_offset);
+}
+
+test "column visibility allocation failure keeps hidden and visible in sync" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = failing.allocator();
+    const cols = [_][]const u8{ "a", "b", "c" };
+    const rows = [_][]const ?[]const u8{&.{ "1", "2", "3" }};
+    var result: db.Result = .{ .arena = .init(a), .columns = &cols, .rows = &rows };
+    defer result.deinit();
+    const tv = try TableView.init(a, &result, false, "t", null, "", null);
+    defer tv.deinit();
+
+    _ = try tv.toggleColumn(1);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, tv.visible.items);
+    tv.visible.shrinkAndFree(a, tv.visible.items.len);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, tv.toggleColumn(1));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, tv.visible.items);
+
+    tv.chooser = .{ .sel = 1, .top = 0 };
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, tv.handleChooserKey(.{ .codepoint = vaxis.Key.enter }));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, tv.visible.items);
+    try std.testing.expect(tv.chooser != null);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, tv.handleChooserKey(.{ .codepoint = 'a' }));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, tv.visible.items);
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    _ = try tv.handleChooserKey(.{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, tv.visible.items);
+    try std.testing.expect(tv.chooser == null);
+
+    _ = try tv.toggleColumn(1);
+    _ = try tv.toggleColumn(2);
+    try std.testing.expectEqualSlices(usize, &.{0}, tv.visible.items);
+    tv.visible.shrinkAndFree(a, tv.visible.items.len);
+    tv.chooser = .{ .sel = 2, .top = 0 };
+    _ = try tv.handleChooserKey(.{ .codepoint = 'o' });
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, tv.hidden.items);
+    try std.testing.expectEqualSlices(usize, &.{2}, tv.visible.items);
+    try std.testing.expectEqual(@as(usize, 0), tv.col);
+    try std.testing.expectEqual(@as(usize, 0), tv.left);
 }
 
 test "filtering reuses the full sorted order without allocating" {

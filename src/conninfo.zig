@@ -187,9 +187,36 @@ pub fn isConnectionString(s: []const u8) bool {
     if (std.mem.indexOf(u8, s, "://") != null) return true;
     if (std.mem.startsWith(u8, s, "sqlite:") or std.mem.startsWith(u8, s, "sqlite3:")) return true;
     if (std.mem.indexOf(u8, s, "@tcp(") != null) return true;
-    if (std.mem.indexOfScalar(u8, s, '=') != null) return true;
+    if (std.mem.indexOfScalar(u8, s, '=') != null and hasLibpqKey(s)) return true;
     if (std.mem.indexOfScalar(u8, s, '/') != null) return true;
     return looksLikeSqlitePath(s);
+}
+
+const libpq_keys = [_][]const u8{
+    "host",            "hostaddr",    "port",        "dbname",      "database",
+    "user",            "password",    "sslmode",     "ssl-mode",    "ssl",
+    "tls",             "driver",      "service",     "options",     "application_name",
+    "connect_timeout", "sslcert",     "sslkey",      "sslrootcert", "sslcrl",
+    "client_encoding", "replication", "search_path",
+};
+
+/// True when at least one token looks like a recognized libpq key/value option.
+/// This keeps bare SQLite filenames containing '=' from being classified as
+/// PostgreSQL connection strings.
+fn hasLibpqKey(s: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, s, " \t\r\n");
+    while (it.next()) |token| {
+        const eq = std.mem.indexOfScalar(u8, token, '=') orelse blk: {
+            const rest = std.mem.trimStart(u8, it.rest(), " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "=")) return false;
+            break :blk token.len;
+        };
+        const key = token[0..eq];
+        for (libpq_keys) |known| {
+            if (std.mem.eql(u8, key, known)) return true;
+        }
+    }
+    return false;
 }
 
 /// Parses a connection string. All returned slices are allocated in `arena`.
@@ -218,7 +245,8 @@ pub fn parse(arena: Allocator, s: []const u8) ParseError!Params {
 
     if (std.mem.indexOf(u8, input, "@tcp(") != null) return parseGoDsn(arena, input);
 
-    if (std.mem.indexOfScalar(u8, input, '=') != null) return parseKeywordValue(arena, input);
+    if (std.mem.indexOfScalar(u8, input, '=') != null and hasLibpqKey(input)) return parseKeywordValue(arena, input);
+    if (looksLikeSqlitePath(input)) return .{ .kind = .sqlite, .database = try arena.dupe(u8, input) };
 
     return .{ .kind = .sqlite, .database = try arena.dupe(u8, input) };
 }
@@ -365,7 +393,10 @@ fn parseGoDsn(arena: Allocator, s: []const u8) ParseError!Params {
         query = tail[q + 1 ..];
         tail = tail[0..q];
     }
-    if (std.mem.startsWith(u8, tail, "/")) p.database = try arena.dupe(u8, tail[1..]);
+    if (tail.len > 0) {
+        if (tail[0] != '/') return error.InvalidConnectionString;
+        p.database = try arena.dupe(u8, tail[1..]);
+    }
     if (query) |q| try applyQuery(arena, &p, q);
     return p;
 }
@@ -465,6 +496,29 @@ test "ipv6 host" {
     defer arena.deinit();
     const p = try parse(arena.allocator(), "postgres://u@[::1]:5432/d");
     try testing.expectEqualStrings("::1", p.host);
+}
+
+test "go dsn and sqlite filename edge cases" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.InvalidConnectionString, parse(a, "u:p@tcp(h:3306)garbage/intended"));
+    try testing.expectError(error.InvalidConnectionString, parse(a, "u:p@tcp(h:3306)garbage?dbname=shop"));
+    const dsn = try parse(a, "u:pw@tcp(h:3306)/intended");
+    try testing.expectEqualStrings("intended", dsn.database);
+    const spaced = "host = localhost dbname=app";
+    try testing.expect(isConnectionString(spaced));
+    const params = try parse(a, spaced);
+    try testing.expectEqual(Kind.postgres, params.kind);
+    try testing.expectEqualStrings("localhost", params.host);
+    try testing.expectEqualStrings("app", params.database);
+    const sqlite = try parse(a, "foo=bar.db");
+    try testing.expectEqual(Kind.sqlite, sqlite.kind);
+    try testing.expectEqualStrings("foo=bar.db", sqlite.database);
+    try testing.expect(isConnectionString("foo=bar.db"));
+    const pg = try parse(a, "dbname=app.db");
+    try testing.expectEqual(Kind.postgres, pg.kind);
+    try testing.expectEqualStrings("app.db", pg.database);
 }
 
 test "connection string detection accepts one libpq parameter" {

@@ -1348,8 +1348,6 @@ fn executeSql(app: *App, text: []const u8, approved: bool) !void {
     const conn = app.conn orelse return app.transcript.addMessage(.err, "not connected — use /connect", .{});
     if (app.job != null) return app.transcript.addMessage(.warn, "busy — wait for the running query", .{});
 
-    var stmts: std.ArrayList([]const u8) = .empty;
-    defer stmts.deinit(app.gpa);
     const dialect: lexer.Dialect = switch (conn.kind) {
         .postgres => .postgres,
         .mysql => .mysql,
@@ -1372,14 +1370,17 @@ fn executeSql(app: *App, text: []const u8, approved: bool) !void {
         }, false));
         return;
     };
-    try lexer.splitStatements(text, dialect, &stmts, app.gpa);
-    if (stmts.items.len == 0) return;
     const job = try app.newJob(.console);
     errdefer if (app.job != job) app.destroyJob(job);
     const a = job.arena.allocator();
-    const sqls = try a.alloc([]const u8, stmts.items.len);
-    for (stmts.items, sqls) |s, *d| d.* = try a.dupe(u8, s);
-    job.sqls = sqls;
+    const owned_text = try a.dupe(u8, text);
+    var stmts: std.ArrayList([]const u8) = .empty;
+    try lexer.splitStatements(owned_text, dialect, &stmts, a);
+    if (stmts.items.len == 0) {
+        app.destroyJob(job);
+        return;
+    }
+    job.sqls = stmts.items;
     job.stream = true;
     job.spill_dir = app.spill_dir;
     @import("../memory.zig").clear(&app.last_sql, app.gpa);
@@ -3039,7 +3040,7 @@ fn finishStreamStatement(app: *App, job: *Job, done: *StreamDone) !void {
                 const keep_inline = total <= Transcript.inline_rows and !spool.isSpilled() and !spool.truncated() and !r.result.truncated;
                 var res = try spool.readResult(app.gpa, 0, Transcript.inline_rows, if (keep_inline) null else Transcript.max_col_width);
                 var res_owned = true;
-                errdefer if (res_owned) res.deinit();
+                defer if (res_owned) res.deinit();
                 res.status = try res.arena.allocator().dupe(u8, r.result.status);
                 res.affected_rows = r.result.affected_rows;
                 res.elapsed_ms = r.ms;
@@ -3090,7 +3091,7 @@ fn settlePartialStream(app: *App, done: *StreamDone, title: ?[]const u8, matches
         if (total > 0) {
             var res = try spool.readResult(app.gpa, 0, Transcript.inline_rows, Transcript.max_col_width);
             var res_owned = true;
-            errdefer if (res_owned) res.deinit();
+            defer if (res_owned) res.deinit();
             res.status = try res.arena.allocator().dupe(u8, "partial");
             res.elapsed_ms = done.partial_ms;
             res.truncated = spool.truncated();
@@ -4064,8 +4065,13 @@ fn startDescribe(app: *App, table: []const u8, from_browse: bool) !void {
 }
 
 fn startDefinition(app: *App, name: []const u8) !void {
-    const a = app.frame_arena.allocator();
-    try app.startDefinitionSql(name, try schema.definitionSql(a, app.conn.?.kind, name));
+    const job = try app.newJob(.{ .definition = undefined });
+    errdefer if (app.job != job) app.destroyJob(job);
+    const a = job.arena.allocator();
+    const sql = try schema.definitionSql(a, app.conn.?.kind, name);
+    job.kind = .{ .definition = try a.dupe(u8, name) };
+    job.sqls = try a.dupe([]const u8, &.{sql});
+    try app.startJob(job);
 }
 
 fn startDefinitionSql(app: *App, name: []const u8, sql: []const u8) !void {
@@ -5448,4 +5454,102 @@ test "winsize coalesces, focus tracks dirty state, and title/progress emit OSC s
     app.setProgress(true);
     app.setProgress(false);
     try std.testing.expectEqualStrings("\x1b]2;zpeek · prod\x1b\\\x1b]9;4;3;0\x1b\\\x1b]9;4;0;0\x1b\\", writer.buffered());
+}
+
+test "stream settlement frees rejected results" {
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var app: App = .{
+        .gpa = a,
+        .io = std.testing.io,
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+    };
+    defer app.deinit();
+
+    const spool = try Spool.create(a, std.testing.io, .{});
+    defer spool.release();
+    try spool.setColumns(&.{"n"});
+    try spool.append(&.{&.{"1"}});
+
+    var failed: StreamDone = .{ .stmt_index = 0, .outcome = .{ .failed = "failed" }, .spool = spool, .partial_ms = 5 };
+    try app.settlePartialStream(&failed, null, true, "failed");
+    try std.testing.expect(app.transcript.live_entry == null);
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.entries.items.len);
+}
+
+test "console SQL splitting and definition SQL allocate in the job arena" {
+    const Fail = struct {
+        fn concurrent(_: ?*anyopaque, _: usize, _: std.mem.Alignment, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            return error.ConcurrencyUnavailable;
+        }
+    };
+    const Fake = struct {
+        const vtable: db.Connection.VTable = .{ .query = query, .last_error = lastError, .cancel = cancel, .close = close };
+        fn query(_: *anyopaque, _: Allocator, _: []const u8, _: db.QueryOptions) db.QueryError!db.Result {
+            return error.QueryFailed;
+        }
+        fn lastError(_: *anyopaque) []const u8 {
+            return "";
+        }
+        fn cancel(_: *anyopaque) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var fake: Fake = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.concurrent = Fail.concurrent;
+
+    for (0..13) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(a, .{ .fail_index = if (fail_index == 12) std.math.maxInt(usize) else fail_index });
+        const gpa = failing.allocator();
+        var app: App = .{
+            .gpa = gpa,
+            .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+            .env = &env,
+            .cfg = .{ .path = "", .found = false },
+            .editor = .init(gpa),
+            .transcript = .init(gpa),
+            .conn_arena = .init(gpa),
+            .popup_arena = .init(gpa),
+            .frame_arena = .init(gpa),
+            .conn = .{ .ptr = &fake, .vtable = &Fake.vtable, .kind = .sqlite, .access = .read_only },
+        };
+        const outcome = app.executeSql("select 1; select 2; select 3", false);
+        if (fail_index == 12) {
+            try std.testing.expectError(error.ConcurrencyUnavailable, outcome);
+        } else if (outcome) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.OutOfMemory, error.ConcurrencyUnavailable => {},
+        }
+        try std.testing.expect(app.job == null);
+        app.deinit();
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+
+    var app: App = .{
+        .gpa = a,
+        .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .env = &env,
+        .cfg = .{ .path = "", .found = false },
+        .editor = .init(a),
+        .transcript = .init(a),
+        .conn_arena = .init(a),
+        .popup_arena = .init(a),
+        .frame_arena = .init(a),
+        .conn = .{ .ptr = &fake, .vtable = &Fake.vtable, .kind = .sqlite, .access = .read_only },
+    };
+    defer app.deinit();
+    try std.testing.expectError(error.ConcurrencyUnavailable, app.startDefinition("view"));
+    try std.testing.expect(app.job == null);
+    try std.testing.expectEqual(@as(usize, 0), app.frame_arena.queryCapacity());
 }

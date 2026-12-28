@@ -139,8 +139,10 @@ const BodySink = struct {
         }
         var fields = std.mem.splitScalar(u8, line, '\t');
         if (b.result.columns.len == 0) {
+            const count = 1 + std.mem.countScalar(u8, line, '\t');
             var names: std.ArrayList([]const u8) = .empty;
-            while (fields.next()) |field| try names.append(a, (try ownedField(a, field)) orelse return error.ProtocolError);
+            try names.ensureTotalCapacity(a, count);
+            while (fields.next()) |field| names.appendAssumeCapacity((try ownedField(a, field)) orelse return error.ProtocolError);
             return b.setColumns(names.items);
         }
         const ncols = b.result.columns.len;
@@ -434,25 +436,13 @@ const Ch = struct {
 
         // Query string: database, output format, id, and a row cap so huge
         // results stop on the server instead of streaming everything.
-        var target: std.ArrayList(u8) = .empty;
-        defer target.deinit(gpa);
-        try target.appendSlice(gpa, "/?default_format=TabSeparatedWithNames&wait_end_of_query=");
-        try target.appendSlice(gpa, if (builder != null and builder.?.stream != null) "0&query_id=" else "1&query_id=");
-        // shortcut: late ClickHouse errors can follow streamed rows; parse exception tags if recoverable partial output is needed.
-        try target.appendSlice(gpa, query_id);
-        // readonly=2 forbids writes but still lets zpeek set the row cap below.
-        if (p.access == .read_only) try target.appendSlice(gpa, "&readonly=2");
-        if (max_rows != std.math.maxInt(usize)) {
-            try target.print(gpa, "&max_result_rows={d}&result_overflow_mode=break", .{max_rows + 1});
-        }
-        if (p.database.len > 0) {
-            try target.appendSlice(gpa, "&database=");
-            try percentEncode(gpa, &target, p.database);
-        }
+        const streaming = builder != null and builder.?.stream != null;
+        const target = try buildTarget(gpa, p, query_id, max_rows, streaming);
+        defer gpa.free(target);
 
         // Until the first response line, a failure on a reused connection means
         // the server had already closed it (a timed-out read is a slow query).
-        const status_line = self.sendHead(t, target.items, host, sql, reuse) catch |err| {
+        const status_line = self.sendHead(t, target, host, sql, reuse) catch |err| {
             if (reused != null and !t.read_timed_out and err != error.OutOfMemory) return error.StaleConnection;
             return err;
         };
@@ -566,14 +556,64 @@ fn summaryNumber(summary: []const u8, key: []const u8) ?u64 {
     return std.fmt.parseInt(u64, summary[start..end], 10) catch null;
 }
 
-fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+fn targetNeedsPercentEncode(c: u8) bool {
+    return !(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~');
+}
+
+fn encodedLength(s: []const u8) Allocator.Error!usize {
+    var len: usize = 0;
+    for (s) |c| len = std.math.add(usize, len, if (targetNeedsPercentEncode(c)) 3 else 1) catch return error.OutOfMemory;
+    return len;
+}
+
+fn writeTargetPart(out: []u8, pos: *usize, part: []const u8) void {
+    @memcpy(out[pos.*..][0..part.len], part);
+    pos.* += part.len;
+}
+
+fn writePercentEncoded(out: []u8, pos: *usize, s: []const u8) void {
+    const hex = "0123456789ABCDEF";
     for (s) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
-            try out.append(gpa, c);
+        if (!targetNeedsPercentEncode(c)) {
+            out[pos.*] = c;
+            pos.* += 1;
         } else {
-            try out.print(gpa, "%{X:0>2}", .{c});
+            out[pos.*] = '%';
+            out[pos.* + 1] = hex[c >> 4];
+            out[pos.* + 2] = hex[c & 0x0f];
+            pos.* += 3;
         }
     }
+}
+
+fn buildTarget(a: Allocator, p: conninfo.Params, query_id: []const u8, max_rows: usize, streaming: bool) Allocator.Error![]u8 {
+    const prefix = "/?default_format=TabSeparatedWithNames&wait_end_of_query=";
+    const id_prefix = if (streaming) "0&query_id=" else "1&query_id=";
+    var max_buf: [80]u8 = undefined;
+    const max_part: []const u8 = if (max_rows != std.math.maxInt(usize))
+        std.fmt.bufPrint(&max_buf, "&max_result_rows={d}&result_overflow_mode=break", .{max_rows + 1}) catch unreachable
+    else
+        "";
+    var total: usize = prefix.len + id_prefix.len + query_id.len + max_part.len;
+    // readonly=2 forbids writes but still lets zpeek set the row cap above.
+    if (p.access == .read_only) total = std.math.add(usize, total, "&readonly=2".len) catch return error.OutOfMemory;
+    if (p.database.len > 0) {
+        total = std.math.add(usize, total, "&database=".len) catch return error.OutOfMemory;
+        total = std.math.add(usize, total, try encodedLength(p.database)) catch return error.OutOfMemory;
+    }
+    const out = try a.alloc(u8, total);
+    var pos: usize = 0;
+    writeTargetPart(out, &pos, prefix);
+    writeTargetPart(out, &pos, id_prefix);
+    writeTargetPart(out, &pos, query_id);
+    if (p.access == .read_only) writeTargetPart(out, &pos, "&readonly=2");
+    writeTargetPart(out, &pos, max_part);
+    if (p.database.len > 0) {
+        writeTargetPart(out, &pos, "&database=");
+        writePercentEncoded(out, &pos, p.database);
+    }
+    std.debug.assert(pos == total);
+    return out;
 }
 
 /// Decodes one TSV field; `\N` is NULL.
@@ -643,6 +683,64 @@ pub fn connect(gpa: Allocator, io: Io, params: conninfo.Params, err_out: *db.Err
 }
 
 const testing = std.testing;
+
+test "ClickHouse request target is built in one allocation" {
+    const a = std.testing.allocator;
+    const params: conninfo.Params = .{ .kind = .clickhouse, .database = "my db" };
+    const expected = "/?default_format=TabSeparatedWithNames&wait_end_of_query=0&query_id=qid&max_result_rows=11&result_overflow_mode=break&database=my%20db";
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    const target = try buildTarget(failing.allocator(), params, "qid", 10, true);
+    defer failing.allocator().free(target);
+    try std.testing.expectEqual(@as(usize, 1), failing.allocations);
+    try std.testing.expectEqualStrings(expected, target);
+
+    var oom = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, buildTarget(oom.allocator(), params, "qid", 10, true));
+    try std.testing.expect(oom.has_induced_failure);
+
+    var readonly_params = params;
+    readonly_params.access = .read_only;
+    readonly_params.database = "db/~x";
+    const readonly_target = try buildTarget(a, readonly_params, "q", std.math.maxInt(usize), false);
+    defer a.free(readonly_target);
+    try std.testing.expectEqualStrings(
+        "/?default_format=TabSeparatedWithNames&wait_end_of_query=1&query_id=q&readonly=2&database=db%2F~x",
+        readonly_target,
+    );
+}
+
+test "wide ClickHouse TSV header parses all columns" {
+    const a = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    for (0..64) |i| {
+        if (i > 0) try body.append(a, '\t');
+        try body.print(a, "c{d}", .{i});
+    }
+    try body.append(a, '\n');
+    for (0..64) |i| {
+        if (i > 0) try body.append(a, '\t');
+        try body.print(a, "{d}", .{i});
+    }
+    try body.append(a, '\n');
+
+    const format = "TabSeparatedWithNames";
+    var response: Ch.Response = .{ .status = 200 };
+    @memcpy(response.format_buf[0..format.len], format);
+    response.format_len = format.len;
+    defer response.deinit(a);
+    var builder = db.ResultBuilder.init(a);
+    defer builder.deinit();
+    var sink: BodySink = .{ .gpa = a, .response = &response, .builder = &builder, .opts = .{} };
+    defer sink.line.deinit(a);
+    try sink.feed(body.items);
+    try sink.finish();
+    try std.testing.expectEqual(@as(usize, 64), builder.result.columns.len);
+    try std.testing.expectEqualStrings("c0", builder.result.columns[0]);
+    try std.testing.expectEqualStrings("c63", builder.result.columns[63]);
+    try std.testing.expectEqual(@as(usize, 1), builder.rows.items.len);
+    try std.testing.expectEqualStrings("63", builder.rows.items[0][63].?);
+}
 
 test "complete TSV lines need no scratch allocation and retain owned values" {
     const a = std.testing.allocator;

@@ -32,6 +32,8 @@ const Sqlite = struct {
         }
         var rest = sql;
         var ran_any = false;
+        var cells: std.ArrayList(Cell) = .empty;
+        defer cells.deinit(gpa);
         while (true) {
             rest = std.mem.trimStart(u8, rest, " \t\r\n;");
             if (rest.len == 0) break;
@@ -53,7 +55,7 @@ const Sqlite = struct {
             const s = stmt orelse continue; // comment-only input
             defer _ = c.sqlite3_finalize(s);
             ran_any = true;
-            self.runStatement(s, &builder, opts) catch |err| {
+            self.runStatement(s, &builder, opts, &cells) catch |err| {
                 if (err != error.StreamStopped) try builder.flushStream();
                 return err;
             };
@@ -62,19 +64,17 @@ const Sqlite = struct {
         return builder.finishQuery();
     }
 
-    fn runStatement(self: *Sqlite, s: *c.sqlite3_stmt, b: *db.ResultBuilder, opts: db.QueryOptions) db.QueryError!void {
+    fn runStatement(self: *Sqlite, s: *c.sqlite3_stmt, b: *db.ResultBuilder, opts: db.QueryOptions, cell_buf: *std.ArrayList(Cell)) db.QueryError!void {
         try b.resetResult();
         const a = b.allocator();
         var types: std.ArrayList(db.SqliteType) = .empty;
         const ncols: usize = @intCast(c.sqlite3_column_count(s));
-        const cells = try a.alloc(Cell, ncols);
+        try cell_buf.resize(b.gpa, ncols);
+        const cells = cell_buf.items;
         const word = firstWord(std.mem.span(c.sqlite3_sql(s)));
         const dml = isDml(word) or (std.ascii.eqlIgnoreCase(word, "with") and c.sqlite3_stmt_readonly(s) == 0);
         if (ncols > 0) {
-            const names = try a.alloc([]const u8, ncols);
-            for (names, 0..) |*n, i| {
-                n.* = try a.dupe(u8, std.mem.span(c.sqlite3_column_name(s, @intCast(i))));
-            }
+            const names = try allocColumnNames(a, s, ncols);
             try b.setColumns(names);
         }
 
@@ -103,11 +103,15 @@ const Sqlite = struct {
                     c.SQLITE_BLOB => .blob,
                     else => .null_value,
                 });
-                const ptr = switch (storage) {
+                const ptr: ?[*]const u8 = switch (storage) {
                     c.SQLITE_NULL => null,
                     c.SQLITE_BLOB => @as(?[*]const u8, @ptrCast(c.sqlite3_column_blob(s, index))),
                     else => c.sqlite3_column_text(s, index),
                 };
+                if (columnConversionError(storage, if (ptr) |p| @as(*const anyopaque, @ptrCast(p)) else null, c.sqlite3_errcode(self.handle))) |code| {
+                    self.setError();
+                    return if (code == c.SQLITE_INTERRUPT) error.Canceled else error.QueryFailed;
+                }
                 const size: usize = if (ptr == null) 0 else @intCast(c.sqlite3_column_bytes(s, index));
                 cells[i] = .{
                     .value = if (ptr) |bytes| bytes[0..size] else if (storage == c.SQLITE_NULL) null else "",
@@ -243,6 +247,33 @@ fn hexBlobInto(out: []u8, bytes: []const u8) void {
     if (shown < bytes.len) _ = std.fmt.bufPrint(out[pos..], "… ({d} bytes)", .{bytes.len}) catch unreachable;
 }
 
+fn allocColumnNames(a: Allocator, s: *c.sqlite3_stmt, ncols: usize) Allocator.Error![][]const u8 {
+    const names = try a.alloc([]const u8, ncols);
+    var total: usize = 0;
+    for (0..ncols) |i| {
+        const name = std.mem.span(c.sqlite3_column_name(s, @intCast(i)));
+        total = std.math.add(usize, total, name.len) catch return error.OutOfMemory;
+    }
+    const buf = try a.alloc(u8, total);
+    var offset: usize = 0;
+    for (names, 0..) |*name, i| {
+        const source = std.mem.span(c.sqlite3_column_name(s, @intCast(i)));
+        @memcpy(buf[offset..][0..source.len], source);
+        name.* = buf[offset..][0..source.len];
+        offset += source.len;
+    }
+    return names;
+}
+
+/// A NULL conversion pointer for a non-NULL value is only valid for an empty
+/// value; any other error code must not be silently turned into "".
+fn columnConversionError(storage: c_int, ptr: ?*const anyopaque, errcode: c_int) ?c_int {
+    if (storage == c.SQLITE_NULL or ptr != null) return null;
+    const primary = errcode & 0xff;
+    if (primary == c.SQLITE_OK or primary == c.SQLITE_ROW or primary == c.SQLITE_DONE) return null;
+    return primary;
+}
+
 fn firstWord(sql: []const u8) []const u8 {
     var tokens: lexer.Iterator = .initDialect(sql, .sqlite);
     while (tokens.next()) |token| {
@@ -260,6 +291,67 @@ fn isDml(word: []const u8) bool {
 
 fn plural(n: usize) []const u8 {
     return if (n == 1) "" else "s";
+}
+
+test "SQLite column conversion failures are not treated as empty values" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(?c_int, null), columnConversionError(c.SQLITE_NULL, null, c.SQLITE_NOMEM));
+    const dummy: u8 = 1;
+    try std.testing.expectEqual(@as(?c_int, null), columnConversionError(c.SQLITE_TEXT, &dummy, c.SQLITE_NOMEM));
+    try std.testing.expectEqual(@as(?c_int, null), columnConversionError(c.SQLITE_BLOB, null, c.SQLITE_OK));
+    try std.testing.expectEqual(@as(?c_int, null), columnConversionError(c.SQLITE_BLOB, null, c.SQLITE_ROW));
+    try std.testing.expectEqual(@as(?c_int, null), columnConversionError(c.SQLITE_BLOB, null, c.SQLITE_DONE));
+    try std.testing.expectEqual(@as(?c_int, c.SQLITE_NOMEM), columnConversionError(c.SQLITE_TEXT, null, c.SQLITE_NOMEM));
+    try std.testing.expectEqual(@as(?c_int, c.SQLITE_NOMEM), columnConversionError(c.SQLITE_BLOB, null, c.SQLITE_NOMEM));
+    try std.testing.expectEqual(@as(?c_int, c.SQLITE_INTERRUPT), columnConversionError(c.SQLITE_TEXT, null, c.SQLITE_INTERRUPT));
+
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    defer conn.close();
+    var result = try conn.query(a, "select '', x'', null, cast(x'' as text)");
+    defer result.deinit();
+    try std.testing.expectEqualStrings("", result.rows[0][0].?);
+    try std.testing.expect(result.rows[0][1] != null);
+    try std.testing.expect(result.rows[0][2] == null);
+    try std.testing.expectEqualStrings("", result.rows[0][3].?);
+}
+
+test "SQLite column names use two allocations and row scratch is reused" {
+    const a = std.testing.allocator;
+    var err: db.ErrorText = .{};
+    defer err.deinit(a);
+    const conn = try connect(a, .{ .kind = .sqlite, .database = ":memory:" }, &err);
+    defer conn.close();
+    const self: *Sqlite = @ptrCast(@alignCast(conn.ptr));
+
+    var stmt: ?*c.sqlite3_stmt = null;
+    const sql = "select 1 as alpha, 2 as beta, 3 as gamma, 4 as delta";
+    var tail: [*c]const u8 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(self.handle, sql, -1, &stmt, &tail));
+    defer _ = c.sqlite3_finalize(stmt.?);
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 2 });
+    const names = try allocColumnNames(failing.allocator(), stmt.?, 4);
+    defer failing.allocator().free(names);
+    const buf: []u8 = @constCast(names[0].ptr[0 .. "alpha".len + "beta".len + "gamma".len + "delta".len]);
+    defer failing.allocator().free(buf);
+    try std.testing.expectEqual(@as(usize, 2), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqualStrings("alpha", names[0]);
+    try std.testing.expectEqualStrings("delta", names[3]);
+
+    var builder = db.ResultBuilder.init(a);
+    defer builder.deinit();
+    var cells: std.ArrayList(Sqlite.Cell) = .empty;
+    defer cells.deinit(a);
+    try self.runStatement(stmt.?, &builder, .{}, &cells);
+    try std.testing.expectEqual(@as(usize, 4), cells.items.len);
+    try std.testing.expect(cells.capacity >= 4);
+    try std.testing.expectEqualStrings("4", builder.rows.items[0][3].?);
+    const scratch_ptr = cells.items.ptr;
+    try self.runStatement(stmt.?, &builder, .{}, &cells);
+    try std.testing.expectEqual(scratch_ptr, cells.items.ptr);
 }
 
 test "oversized text is rejected before allocation and BLOB uses preview size" {

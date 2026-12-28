@@ -39,6 +39,8 @@ pub fn parseDocument(arena: Allocator, src: []const u8, diag: ?*Diagnostic) Erro
     return p.document();
 }
 
+const TableState = enum { implicit, explicit, inline_table };
+
 const Parser = struct {
     arena: Allocator,
     src: []const u8,
@@ -46,6 +48,7 @@ const Parser = struct {
     line: usize = 1,
     diag: ?*Diagnostic,
     nesting: usize = 0,
+    table_state: std.AutoHashMapUnmanaged(*Table, TableState) = .empty,
 
     fn fail(p: *Parser, message: []const u8) Error {
         if (p.diag) |d| d.* = .{ .line = p.line, .message = message };
@@ -99,7 +102,7 @@ const Parser = struct {
     }
 
     fn document(p: *Parser) Error!Document {
-        const root = try p.newTable();
+        const root = try p.newTable(.implicit);
         var current = root;
         while (true) {
             p.skipBlank();
@@ -115,7 +118,26 @@ const Parser = struct {
                 if (p.peek() != ']') return p.fail("expected ']'");
                 p.advance();
                 try p.endOfLine();
-                current = try p.descend(root, path.items);
+                const parent = try p.descend(root, path.items[0 .. path.items.len - 1]);
+                const key = path.items[path.items.len - 1];
+                const gop = try parent.getOrPut(p.arena, key);
+                if (gop.found_existing) {
+                    switch (gop.value_ptr.*) {
+                        .table => |sub| switch (p.tableState(sub)) {
+                            .implicit => {
+                                try p.table_state.put(p.arena, sub, .explicit);
+                                current = sub;
+                            },
+                            .explicit => return p.fail("table already defined"),
+                            .inline_table => return p.fail("inline table cannot be extended"),
+                        },
+                        else => return p.fail("key already defined as a non-table"),
+                    }
+                } else {
+                    const sub = try p.newTable(.explicit);
+                    gop.value_ptr.* = .{ .table = sub };
+                    current = sub;
+                }
                 p.nesting = path.items.len;
             } else {
                 try p.keyValue(current);
@@ -125,10 +147,15 @@ const Parser = struct {
         return .{ .root = root, .current = current };
     }
 
-    fn newTable(p: *Parser) Allocator.Error!*Table {
+    fn newTable(p: *Parser, state: TableState) Allocator.Error!*Table {
         const t = try p.arena.create(Table);
         t.* = .empty;
+        try p.table_state.put(p.arena, t, state);
         return t;
+    }
+
+    fn tableState(p: *Parser, t: *Table) TableState {
+        return p.table_state.get(t) orelse .implicit;
     }
 
     /// Walks/creates nested tables for a dotted path.
@@ -138,11 +165,14 @@ const Parser = struct {
             const gop = try t.getOrPut(p.arena, key);
             if (gop.found_existing) {
                 switch (gop.value_ptr.*) {
-                    .table => |sub| t = sub,
+                    .table => |sub| {
+                        if (p.tableState(sub) == .inline_table) return p.fail("inline table cannot be extended");
+                        t = sub;
+                    },
                     else => return p.fail("key already defined as a non-table"),
                 }
             } else {
-                const sub = try p.newTable();
+                const sub = try p.newTable(.implicit);
                 gop.value_ptr.* = .{ .table = sub };
                 t = sub;
             }
@@ -221,6 +251,36 @@ const Parser = struct {
         return p.number();
     }
 
+    fn validNumberSeparators(raw: []const u8) bool {
+        var base: u8 = 10;
+        var i: usize = 0;
+        if (raw.len > 0 and (raw[0] == '+' or raw[0] == '-')) i = 1;
+        if (i + 1 < raw.len and raw[i] == '0') {
+            base = switch (raw[i + 1]) {
+                'x', 'X' => 16,
+                'o', 'O' => 8,
+                'b', 'B' => 2,
+                else => 10,
+            };
+        }
+        for (raw, 0..) |ch, idx| {
+            if (ch != '_') continue;
+            if (idx == 0 or idx + 1 >= raw.len) return false;
+            if (!numberDigitValid(raw[idx - 1], base) or !numberDigitValid(raw[idx + 1], base)) return false;
+        }
+        return true;
+    }
+
+    fn numberDigitValid(ch: u8, base: u8) bool {
+        return switch (base) {
+            2 => ch == '0' or ch == '1',
+            8 => ch >= '0' and ch <= '7',
+            10 => std.ascii.isDigit(ch),
+            16 => std.ascii.isHex(ch),
+            else => false,
+        };
+    }
+
     fn number(p: *Parser) Error!Value {
         const start = p.pos;
         while (p.peek()) |ch| {
@@ -228,6 +288,7 @@ const Parser = struct {
         }
         const raw = p.src[start..p.pos];
         if (raw.len == 0) return p.fail("expected value");
+        if (!validNumberSeparators(raw)) return p.fail("invalid numeric separator");
         var buf: [64]u8 = undefined;
         var n: usize = 0;
         for (raw) |ch| {
@@ -265,7 +326,7 @@ const Parser = struct {
 
     fn inlineTable(p: *Parser) Error!Value {
         p.advance(); // {
-        const t = try p.newTable();
+        const t = try p.newTable(.inline_table);
         p.skipSpaces();
         if (p.peek() == '}') {
             p.advance();
@@ -502,4 +563,52 @@ test "CRLF multiline strings preserve error line numbers and reject signed unico
     try testing.expectEqual(@as(usize, 3), diag.line);
     try testing.expectError(error.SyntaxError, parse(a, "a = \"\\u+041\"", &diag));
     try testing.expectError(error.SyntaxError, parse(a, "a = \"\\U+0000041\"", &diag));
+}
+
+test "numeric underscores must separate valid digits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "value = 3_306",
+        "value = 0xdead_beef",
+        "value = 0o7_5",
+        "value = 0b1010_0101",
+        "value = 1_000.5_5",
+    }) |src| {
+        _ = try parse(a, src, null);
+    }
+    var diag: Diagnostic = .{};
+    for ([_][]const u8{
+        "value = 1__2",
+        "value = _1",
+        "value = 1_",
+        "value = 1_.2",
+        "value = 1._2",
+        "value = 0x_1",
+        "value = 1e_2",
+        "value = 0b1_2",
+    }) |src| {
+        try testing.expectError(error.SyntaxError, parse(a, src, &diag));
+        try testing.expectEqualStrings("invalid numeric separator", diag.message);
+    }
+}
+
+test "table headers reject redefinition and inline table extension" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const implicit_parent = try parse(a, "[a.b]\nx = 1\n[a]\ny = 2\n", null);
+    const parent = implicit_parent.get("a").?.table;
+    try testing.expectEqual(@as(i64, 1), parent.get("b").?.table.get("x").?.integer);
+    try testing.expectEqual(@as(i64, 2), parent.get("y").?.integer);
+    _ = try parse(a, "[a]\nx = 1\n[a.b]\ny = 2\n", null);
+    _ = try parse(a, "a = { b = 1 }\n[b]\nc = 2\n", null);
+    try testing.expectError(error.SyntaxError, parse(a, "[a]\nx = 1\n[a]\ny = 2\n", &diag));
+    try testing.expectEqualStrings("table already defined", diag.message);
+    try testing.expectError(error.SyntaxError, parse(a, "a = { b = 1 }\n[a]\nc = 2\n", &diag));
+    try testing.expectEqualStrings("inline table cannot be extended", diag.message);
+    try testing.expectError(error.SyntaxError, parse(a, "a = { b = 1 }\na.c = 2\n", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "inline table") != null);
 }
