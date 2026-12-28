@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/alaleks/zpeek" alt="MIT license"></a>
 </p>
 
-![zpeek terminal database client showing table browsing, SQL filtering, foreign-key preview, schema inspection, saved queries, and connection profiles](examples/demo.gif)
+![zpeek terminal database client showing horizontal scrolling, column hiding, row filtering, foreign-key navigation, schema inspection, view browsing, SQL autocomplete, and color-coded connections](examples/demo.gif)
 
 zpeek is a terminal user interface (TUI) and command-line SQL client for developers who want to work with databases without leaving the terminal. It runs locally or over SSH, starts in milliseconds, and has no runtime dependencies.
 

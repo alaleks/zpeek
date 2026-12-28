@@ -1,21 +1,26 @@
-# zpeek demo · ~40 seconds
+# zpeek terminal walkthrough
 
-The [VHS tape](demo.tape) renders the full terminal walkthrough as `examples/demo.gif` and `examples/demo.mp4`. Both `dev` and `prod` are local, read-only SQLite databases built from [demo.sql](demo.sql); no production database is used.
+[Watch the MP4](demo.mp4) · [Open the GIF](demo.gif)
 
-| Segment | What it shows |
+The [sample shop](demo.sql) has 120 customers, 360 orders and a view of 240 paid orders.
+Both connection profiles use local SQLite copies of the same synthetic data in read-only mode.
+
+| Step | Keys and expected result |
 | --- | --- |
-| 1. Browse `orders` | Run `/tables`, open `orders`, and show the grid with `PK` and `↗` foreign-key markers plus the green `dev` badge. |
-| 2. Live `WHERE` filter | Press `/`, enter `status = 'paid' AND total_usd >= 100`, and filter rows in place. |
-| 3. Foreign-key navigation | Move to `customer_id`, press `f` to preview the related `customers` record without a `JOIN`, inspect the `email` cell with `enter`, and close the preview. |
-| 4. Schema inspection | Press `w` inside `/browse` to view columns, primary/foreign keys, `CHECK` constraints, and indexes, then press `esc` to return to the same filtered grid. |
-| 5. Autocomplete & saved queries | Return to the prompt with `q`, complete `paid_orders` with `tab`, run the query, save it as `high_value_orders` (`ctrl+s`), and open the saved-query picker with live SQL preview (`ctrl+r`). |
-| 6. Environment switch | Run `/connect`, show both saved profiles, and switch from `dev` to `prod` with its orange badge. |
+| Browse | Run `/tables`, search for `orders` and press Enter. Look for the green `dev` badge and the key markers on `id` and `customer_id`. |
+| Scroll and hide | Move right to `tracking_code`. Press `c`, toggle it with Space and close the picker with Esc. Scroll left to the first column. |
+| Filter | Press `/`, enter `status = 'paid' AND total_usd >= 100` and press Enter. Press `t` to count the 136 matches. |
+| Follow a foreign key | Move right to `customer_id` and press `f`. Move down twice and press Enter to inspect the customer's email. Press Esc and then `f` to close the preview. |
+| Inspect the schema | Press `w` to see columns, constraints and indexes. Press Esc and then `q` to return to the console. |
+| Browse a view | Run `/browse paid_orders` to see customer names alongside purchases. Press `q` to return. |
+| Complete and run SQL | Type `SELECT * FROM paid`, press Tab, type ` WHERE tot`, press Tab and finish with ` >= 150 LIMIT 5;`. Press Enter to run it. |
+| Switch connections | Run `/connect`, move down and press Enter to switch to the orange `prod` profile. |
 
-Regenerate `examples/demo.gif` and `examples/demo.mp4` from the repository root:
+With Zig, SQLite, VHS and FFmpeg installed, run from the repository root:
 
 ```sh
 zig build -Doptimize=ReleaseSafe
 vhs examples/demo.tape
 ```
 
-The tape creates disposable SQLite databases and config state under `.zig-cache/demo`, so re-running it leaves the repository clean.
+The [tape](demo.tape) rebuilds the sample databases under `.zig-cache/demo` and writes both recordings to `examples/`.
