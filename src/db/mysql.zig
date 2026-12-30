@@ -71,6 +71,7 @@ const My = struct {
             const header = try r.takeArray(4);
             const len: usize = @as(usize, header[0]) | (@as(usize, header[1]) << 8) | (@as(usize, header[2]) << 16);
             self.seq = header[3] +% 1;
+            if (self.buf.items.len == 0) @import("../memory.zig").preparePacket(&self.buf, self.gpa, len);
             const start = self.buf.items.len;
             const end = try checkedLogicalPacketEnd(start, len);
             try self.buf.resize(self.gpa, end);

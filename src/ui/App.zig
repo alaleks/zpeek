@@ -54,8 +54,6 @@ const Loop = vaxis.Loop(Event);
 
 /// Max rows kept for non-streaming results (such as /explain).
 const console_row_limit = 10_000;
-/// Encoded bytes kept in memory per streamed console result before spilling to disk.
-const console_spool_memory_bytes = 4 * 1024 * 1024;
 const stream_notify_interval_ms = 50;
 const history_limit = 1000;
 const connect_job_timeout_ms = 30_000;
@@ -2811,7 +2809,6 @@ fn runStreamingConsoleJob(app: *App, job: *Job, conn: db.Connection) void {
                 // (TableView / export) holding the previous spool never see it reset.
                 const spool = try Spool.create(self.app.gpa, self.app.io, .{
                     .spill_dir = self.job.spill_dir,
-                    .memory_bytes = console_spool_memory_bytes,
                 });
                 errdefer spool.release();
                 try spool.setColumns(columns);
@@ -3037,7 +3034,9 @@ fn finishStreamStatement(app: *App, job: *Job, done: *StreamDone) !void {
         .result => |r| {
             if (done.spool) |spool| {
                 const total = spool.count();
-                const keep_inline = total <= Transcript.inline_rows and !spool.isSpilled() and !spool.truncated() and !r.result.truncated;
+                // A temporary spill must not change a small result's view or export selection.
+                const keep_inline = total <= Transcript.inline_rows and spool.encoded_bytes <= spool.opts.memory_bytes and
+                    !spool.truncated() and !r.result.truncated;
                 var res = try spool.readResult(app.gpa, 0, Transcript.inline_rows, if (keep_inline) null else Transcript.max_col_width);
                 var res_owned = true;
                 defer if (res_owned) res.deinit();
@@ -3062,6 +3061,8 @@ fn finishStreamStatement(app: *App, job: *Job, done: *StreamDone) !void {
                     } });
                     res_owned = false;
                 }
+                if (keep_inline and app.table_view != null and app.table_view.?.spool == spool)
+                    try app.openLastResult();
             } else {
                 if (matches_live) {
                     if (app.transcript.finishLive(r.result, null, r.ms)) {
@@ -5162,6 +5163,64 @@ test "progressive SQL editor streams first row before finish, pages past 10k row
     const json = try Io.Dir.cwd().readFileAlloc(app.io, json_path, a, .limited(4 * 1024 * 1024));
     defer a.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"id\": \"15000\"") != null);
+}
+
+test "a small result that spills still exports only the visible columns" {
+    const a = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    const payload = try a.alloc(u8, 2_000_000);
+    defer a.free(payload);
+    @memset(payload, 'x');
+    for ([_]bool{ false, true }) |open_live| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var app: App = .{
+            .gpa = a,
+            .io = std.testing.io,
+            .env = &env,
+            .cfg = .{ .path = "", .found = false },
+            .editor = .init(a),
+            .transcript = .init(a),
+            .conn_arena = .init(a),
+            .popup_arena = .init(a),
+            .frame_arena = .init(a),
+        };
+        defer app.deinit();
+        const job = try app.newJob(.console);
+        defer app.destroyJob(job);
+        job.sqls = &.{"select id, payload"};
+        const spool = try Spool.create(a, app.io, .{ .spill_dir = tmp.dir });
+        defer spool.release();
+        try spool.setColumns(&.{ "id", "payload" });
+        try spool.append(&.{&.{ "1", "first" }});
+        if (open_live) {
+            job.live.spool = spool.retain();
+            app.drainLiveJob(job);
+            try app.openLastResult();
+        }
+        try spool.append(&.{&.{ "2", payload }});
+        try std.testing.expect(spool.isSpilled());
+        var done: StreamDone = .{
+            .stmt_index = 0,
+            .spool = spool,
+            .outcome = .{ .result = .{ .result = .{ .arena = .init(a) }, .ms = 1 } },
+        };
+        defer done.outcome.result.result.deinit();
+        try app.finishStreamStatement(job, &done);
+        if (!open_live) try app.openLastResult();
+        try app.handleTableKey(.{ .codepoint = 'l' });
+        try app.handleTableKey(.{ .codepoint = 'x' });
+        try app.handleTableKey(.{ .codepoint = 'e' });
+        try app.handlePickerKey(.{ .codepoint = vaxis.Key.enter });
+        const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "view" });
+        defer a.free(path);
+        try app.handlePickerKey(.{ .codepoint = 0, .text = path });
+        try app.handlePickerKey(.{ .codepoint = vaxis.Key.enter });
+        const csv = try tmp.dir.readFileAlloc(app.io, "view.csv", a, .limited(1024));
+        defer a.free(csv);
+        try std.testing.expectEqualStrings("\"id\"\r\n\"1\"\r\n\"2\"\r\n", csv);
+    }
 }
 
 test "live console stream displays rows before the query finishes and settles partial errors" {

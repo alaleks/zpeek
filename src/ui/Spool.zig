@@ -3,7 +3,7 @@
 //! The query worker appends batches while the UI thread reads windows of rows.
 //! Rows are packed into pages (at most `page_rows` rows or `page_bytes` bytes);
 //! each cell is a length-prefixed byte string, so appending allocates nothing
-//! once the tail page has reached its working size. The first `memory_bytes`
+//! once the tail page has reached its working size. With temporary storage the first MiB
 //! of pages stay in memory, later pages are written to an unlinked temporary
 //! file and read back on demand. Memory use is therefore bounded no matter how
 //! many rows arrive, and every row stays reachable by index.
@@ -22,8 +22,7 @@ const Spool = @This();
 pub const Options = struct {
     /// Directory for the temporary spill file; null keeps everything in memory.
     spill_dir: ?Io.Dir = null,
-    /// Encoded bytes kept in memory before pages go to the spill file. Without a
-    /// spill directory this is also the capacity of the whole spool.
+    /// In-memory capacity when temporary storage is unavailable or fails.
     memory_bytes: usize = 4 * 1024 * 1024,
     /// Upper bound for all encoded rows. Later rows are dropped and `truncated` is set.
     max_bytes: u64 = 2 * 1024 * 1024 * 1024,
@@ -100,6 +99,7 @@ file_name: ?[name_len]u8 = null,
 
 /// Lock-free mirrors for polling from the UI thread.
 published_rows: std.atomic.Value(u64) = .init(0),
+published_resident_bytes: std.atomic.Value(usize) = .init(0),
 published_truncated: std.atomic.Value(bool) = .init(false),
 
 pub fn create(gpa: Allocator, io: Io, opts: Options) Allocator.Error!*Spool {
@@ -157,11 +157,9 @@ pub fn truncated(s: *const Spool) bool {
     return s.published_truncated.load(.acquire);
 }
 
-/// Encoded bytes currently held in memory (resident pages plus the tail page).
-pub fn residentBytes(s: *Spool) usize {
-    s.lock();
-    defer s.unlock();
-    return s.resident_bytes + s.tail.items.len;
+/// Resident pages and tail at the last batch boundary. Never waits for spill I/O.
+pub fn residentBytes(s: *const Spool) usize {
+    return s.published_resident_bytes.load(.acquire);
 }
 
 pub fn columnCount(s: *Spool) usize {
@@ -201,6 +199,7 @@ fn resetLocked(s: *Spool) void {
     s.file_len = 0;
     s.columns = &.{};
     _ = s.columns_arena.reset(.retain_capacity);
+    s.published_resident_bytes.store(0, .release);
     s.published_rows.store(0, .release);
     s.published_truncated.store(false, .release);
 }
@@ -217,7 +216,10 @@ pub fn receive(s: *Spool, columns: []const []const u8, rows: []const []const ?[]
 pub fn append(s: *Spool, rows: []const []const ?[]const u8) Allocator.Error!void {
     s.lock();
     defer s.unlock();
-    defer s.published_rows.store(s.sealed_rows + s.tail_rows, .release);
+    defer {
+        s.published_resident_bytes.store(s.resident_bytes + s.tail.items.len, .release);
+        s.published_rows.store(s.sealed_rows + s.tail_rows, .release);
+    }
     for (rows) |row| try s.appendRowLocked(row);
 }
 
@@ -302,7 +304,8 @@ fn sealTail(s: *Spool) Allocator.Error!void {
     try s.pages.ensureUnusedCapacity(s.gpa, 1);
     const page_len: u32 = @intCast(len);
     const first_row = s.sealed_rows;
-    if (s.canSpill() and s.resident_bytes + len > s.opts.memory_bytes) {
+    const spill_threshold = @min(s.opts.memory_bytes, 1024 * 1024);
+    if (s.canSpill() and s.resident_bytes + len > spill_threshold) {
         if (s.spillTail()) |offset| {
             s.pages.appendAssumeCapacity(.{ .first_row = first_row, .rows = s.tail_rows, .len = page_len, .data = null, .offset = offset });
             s.finishSeal(len);
@@ -388,6 +391,7 @@ fn snapshotLocked(s: *Spool, r: *Reader, start: u64) ReadError!Snapshot {
 /// at most `limit` of them; empty when `start` is past the last row. With
 /// `preview`, every cell is shortened to that display width.
 pub fn read(s: *Spool, r: *Reader, start: u64, limit: usize, preview: ?usize) ReadError![]const []const ?[]const u8 {
+    @import("../memory.zig").clear(&r.buf, r.gpa);
     const snap = blk: {
         s.lock();
         defer s.unlock();
@@ -398,7 +402,7 @@ pub fn read(s: *Spool, r: *Reader, start: u64, limit: usize, preview: ?usize) Re
     const n = @min(snap.rows - skip, limit);
     try r.cells.resize(r.gpa, n * snap.ncols);
     try r.rows.resize(r.gpa, n);
-    _ = r.arena.reset(.retain_capacity);
+    _ = r.arena.reset(.{ .retain_with_limit = render.scratch_limit });
     const data = r.buf.items;
     var pos: usize = 0;
     for (0..skip + n) |row_index| {
@@ -429,6 +433,21 @@ pub fn read(s: *Spool, r: *Reader, start: u64, limit: usize, preview: ?usize) Re
 /// Copies up to `max_rows` rows from `start` into a new Result. `preview`
 /// shortens every cell to that display width (like the transcript does).
 pub fn readResult(s: *Spool, gpa: Allocator, start: u64, max_rows: usize, preview: ?usize) ReadError!db.Result {
+    return s.readWindow(gpa, start, max_rows, preview, std.math.maxInt(usize));
+}
+
+pub fn readWindow(s: *Spool, gpa: Allocator, start: u64, max_rows: usize, preview: ?usize, page_budget: usize) ReadError!db.Result {
+    var limit = max_rows;
+    while (true) {
+        var result = try s.copyWindow(gpa, start, limit, preview, page_budget);
+        if (result.rows.len <= 1 or result.capacity() <= page_budget) return result;
+        // Arena growth can overshoot the estimate. Release the window before retrying.
+        limit = result.rows.len / 2;
+        result.deinit();
+    }
+}
+
+fn copyWindow(s: *Spool, gpa: Allocator, start: u64, max_rows: usize, preview: ?usize, page_budget: usize) ReadError!db.Result {
     var builder = db.ResultBuilder.init(gpa);
     errdefer builder.deinit();
     {
@@ -444,20 +463,28 @@ pub fn readResult(s: *Spool, gpa: Allocator, start: u64, max_rows: usize, previe
     defer reader.deinit();
     var next = start;
     var remaining = max_rows;
-    const unlimited: db.QueryOptions = .{ .max_bytes = std.math.maxInt(usize) };
-    while (remaining > 0) {
+    var used: usize = 0;
+    pages: while (remaining > 0) {
         const rows = try s.read(&reader, next, remaining, preview);
         if (rows.len == 0) break;
         for (rows) |row| {
             var bytes: usize = 0;
             for (row) |cell| bytes += if (cell) |v| v.len else 0;
-            var buffer = (try builder.allocRow(ncols, bytes, unlimited)) orelse return error.OutOfMemory;
+            // Always admit the first row so navigation advances even for a huge cell.
+            const size = bytes +| ncols *| @sizeOf(?[]const u8) +| @sizeOf([]const ?[]const u8);
+            if (used > 0 and size > page_budget -| used) break :pages;
+            used +|= size;
+            var buffer = (try builder.allocRow(ncols, bytes, .{ .max_bytes = std.math.maxInt(usize) })) orelse return error.OutOfMemory;
             for (row, 0..) |cell, i| buffer.put(i, cell);
             builder.commitRow(buffer) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // Only raised when the builder streams, which this one never does.
                 error.StreamStopped => unreachable,
             };
+            if (page_budget != std.math.maxInt(usize)) {
+                const index_bytes = builder.rows.capacity *| @sizeOf([]const ?[]const u8);
+                if (builder.result.arena.queryCapacity() +| index_bytes > page_budget) break :pages;
+            }
         }
         next += rows.len;
         remaining -= rows.len;
@@ -808,11 +835,17 @@ test "setColumns resets spill state and clears isSpilled" {
     const chunk: [200]u8 = @splat('a');
     try s.append(&.{ &.{&chunk}, &.{&chunk}, &.{&chunk} });
     try testing.expect(s.isSpilled());
+    {
+        s.lock();
+        defer s.unlock();
+        try testing.expectEqual(@as(usize, 202), s.residentBytes());
+    }
     s.spill_failed = true;
     try s.setColumns(&.{"b"});
     try testing.expect(!s.isSpilled());
     try testing.expect(!s.spill_failed);
     try testing.expectEqual(@as(u64, 0), s.count());
+    try testing.expectEqual(@as(usize, 0), s.residentBytes());
 }
 
 test "release frees the spool only after the last reference" {
@@ -823,4 +856,67 @@ test "release frees the spool only after the last reference" {
     try other.append(&.{&.{"still alive"}});
     try testing.expectEqual(@as(u64, 1), other.count());
     other.release();
+}
+
+test "page budget admits an oversized row alone and resumes at its successor" {
+    const a = testing.allocator;
+    const spool = try Spool.create(a, testing.io, .{});
+    defer spool.release();
+    try spool.setColumns(&.{"v"});
+    try spool.append(&.{ &.{"a"}, &.{"large value"}, &.{"b"} });
+    for ([_][]const u8{ "a", "large value", "b" }, 0..) |value, index| {
+        var page = try spool.readWindow(a, index, 1000, null, 1);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 1), page.rows.len);
+        try testing.expectEqualStrings(value, page.rows[0][0].?);
+        try testing.expect(!page.truncated);
+    }
+}
+
+test "default spool spills after one MiB and retains four MiB without disk" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const value = try a.alloc(u8, 64 * 1024);
+    defer a.free(value);
+    @memset(value, 'x');
+    for ([_]?Io.Dir{ tmp.dir, null }) |dir| {
+        const s = try Spool.create(a, testing.io, .{ .spill_dir = dir });
+        defer s.release();
+        try s.setColumns(&.{"v"});
+        for (0..60) |_| try s.append(&.{&.{value}});
+        try testing.expectEqual(dir != null, s.isSpilled());
+        try testing.expect(!s.truncated());
+        try testing.expectEqual(@as(u64, 60), s.count());
+        if (dir != null) try testing.expect(s.residentBytes() <= 1024 * 1024);
+        var last = try s.readResult(a, 59, 1, null);
+        defer last.deinit();
+        try testing.expectEqualStrings(value, last.rows[0][0].?);
+    }
+}
+
+test "grid page includes arena slack and row index in its budget" {
+    const a = testing.allocator;
+    const s = try Spool.create(a, testing.io, .{});
+    defer s.release();
+    try s.setColumns(&.{"v"});
+    const value = try a.alloc(u8, 32761);
+    defer a.free(value);
+    for (0..127) |i| {
+        @memset(value, @intCast(i));
+        try s.append(&.{&.{value}});
+    }
+    const limit = 4 * 1024 * 1024;
+    var start: usize = 0;
+    while (start < 127) {
+        var page = try s.readWindow(a, start, 1000, null, limit);
+        defer page.deinit();
+        try testing.expect(page.capacity() <= limit);
+        try testing.expect(page.rows.len > 0);
+        for (page.rows) |row| {
+            try testing.expectEqual(start, row[0].?[0]);
+            start += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 127), start);
 }

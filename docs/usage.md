@@ -83,7 +83,7 @@ Headers identify key columns: `PK` means primary key, `UQ` means a column belong
 | `c` | Open columns; `space` hides/shows a column, `enter` jumps to it (showing it if hidden) |
 | `y` / `Y` | Copy a cell / row |
 | `d` | Prepare selected-row deletion for confirmation |
-| `e` | Export retained rows in the current sort/filter order and visible columns |
+| `e` | Export the current view, or all rows and columns when the footer says `export all` |
 | `q` / `esc` | Return to the console |
 
 Row deletion requires a primary key and is unavailable for ClickHouse or read-only connections. See [deletion safeguards](security.md#deleting-rows).
@@ -117,7 +117,7 @@ Export the last retained query result:
 /export json ./result
 ```
 
-Omit the path to enter it in a dialog. In a table or plan viewer, press `e`, choose CSV or JSON, and enter a new file path. The selected format's `.csv` or `.json` extension is appended automatically unless the filename already ends with it (case-insensitive). Table export includes the current visible columns and retained rows in their displayed sort/filter order. For a large streamed console result backed by a spool, export streams all spooled rows directly to disk in constant memory. In `/browse`, that means the current page, not the entire database table.
+Omit the path to enter it in a dialog. In a table or plan viewer, press `e`, choose CSV or JSON, and enter a new file path. The selected format's `.csv` or `.json` extension is appended automatically unless the filename already ends with it (case-insensitive). Table export includes the current visible columns and retained rows in their displayed sort/filter order. When the viewer shows `e export all`, it streams all stored rows and columns in query order, including hidden columns and rows excluded by the page filter. In `/browse`, that means the current page, not the entire database table.
 
 The export command refuses to overwrite an existing file. It writes a temporary file and moves it into place when complete. On Unix, the new file is private to your user.
 
@@ -163,7 +163,7 @@ Plans open in the full-screen table viewer. Move between steps and columns, use 
 
 ## Result limits
 
-The console shows up to 50 rows inline and streams rows as they arrive, showing progress while the query runs. `ctrl+o` opens the newest result in the full-screen viewer (including while rows are still streaming). Small results (up to 50 rows) stay inline with full cell values. Larger results are stored in a paged spool: up to 4 MiB of encoded rows stay in memory, and additional pages spill to an unlinked temporary file (up to 2 GiB total) so the viewer can page through them 1,000 rows at a time (`n` / `p`) without retaining the entire result in RAM. If no temporary directory is available, the spool stops at the 4 MiB in-memory limit and marks the result as truncated.
+The console shows up to 50 rows inline and streams rows as they arrive, showing progress while the query runs. `ctrl+o` opens the newest result in the full-screen viewer (including while rows are still streaming). Completed results with up to 50 rows and at most 4 MiB of encoded data keep full cell values inline, even if they used a temporary file during loading. Larger results use a paged spool: up to 1 MiB of encoded rows stay in memory, and additional pages spill to an unlinked temporary file (up to 2 GiB total) so the viewer can page through them up to 1,000 rows at a time (4 MiB of retained result capacity per window, allowing one oversized row) (`n` / `p`) without retaining the entire result in RAM. Loading a page can temporarily use more memory while the previous page and decoding buffers are live. If temporary storage is unavailable, the spool stops at the 4 MiB in-memory limit and marks the result as truncated.
 
 Once a newer result arrives, older results release their spool and keep only cell previews for the first 50 rows. Full cell values, viewing and export remain available for the newest result.
 

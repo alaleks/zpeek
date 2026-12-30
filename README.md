@@ -22,8 +22,10 @@ zpeek is a terminal user interface (TUI) and command-line SQL client for develop
 - **Browse data from the keyboard.** Open tables, filter with `WHERE`, sort columns, hide columns, and read long cell values.
 - **Follow relationships quickly.** Put the cursor on a foreign-key cell and press `f` to preview the referenced record without writing a `JOIN`.
 - **Write SQL with context.** Get dialect- and schema-aware autocomplete, syntax highlighting, query plans, searchable history, and saved `.sql` queries.
-- **Use it in scripts.** Run one-off queries and export results as CSV or JSON.
-- **Keep environments separate.** Use named connection profiles, color badges, environment-based passwords, and read-only or restricted access modes.
+- **Run your own SQL.** Execute queries and multi-statement scripts in the interactive editor or from the command line with `-e`.
+- **Export results to CSV or JSON.** Use `/export` in the editor or `--stream` in the CLI for large exports.
+- **Set access per connection.** Choose `read_only`, `read_delete` (read and delete with `WHERE`), or `full` for each saved profile.
+- **Keep environments separate.** Use named profiles, color badges, and passwords from environment variables.
 - **Stay lightweight.** Drivers are compiled into one native binary. There is no GUI, runtime, or client library to install.
 
 ## Supported databases
@@ -90,13 +92,6 @@ zpeek prod -e 'select id, email from users limit 100' --format csv > users.csv
 zpeek prod -e 'select id, email from users' --format csv --stream > users.csv
 ```
 
-### First 30 seconds
-
-1. Type `/tables` and press `enter` to choose a table.
-2. Press `/` to add a `WHERE` filter, `s` to sort, or `c` to choose columns.
-3. Move to a foreign-key cell and press `f` to preview the related row.
-4. Press `q` to return to the SQL prompt.
-
 ## Useful commands and keys
 
 | Input | What it does |
@@ -104,15 +99,22 @@ zpeek prod -e 'select id, email from users' --format csv --stream > users.csv
 | `/tables` | Choose a table to browse |
 | `/describe <table>` | Inspect columns, indexes, and constraints |
 | `/views`, `/functions`, `/triggers` | Browse database object definitions |
-| `/export csv` / `/export json` | Export the last retained result |
-| `/explain` | Open a query plan |
+| `/export <csv\|json> [path]` | Export the last retained result to a file |
+| `/explain [SQL]` | Show the query plan for the supplied SQL or the last query |
 | `/connect <name>` | Switch to a saved connection |
-| `ctrl+s` / `ctrl+r` | Save or search saved SQL |
+| `ctrl+s` | Save the current draft or the last query |
+| `ctrl+r` | Search saved queries |
 | `alt+r` | Search SQL history |
-| `f` in a foreign-key cell | Preview the referenced row |
-| `w` in a table | Inspect the table schema |
+| `f` while browsing a table | Preview the row referenced by the selected foreign-key cell |
+| `w` while browsing a table | Inspect the table schema |
 
-See the complete [usage guide](docs/usage.md) for commands, keybindings, browsing, exports, and query plans.
+See the [usage guide](docs/usage.md) for all commands and keybindings.
+
+## Memory usage
+
+The TUI used **5.63 MiB** at idle and peaked at **9.81 MiB** when reading 100,000 rows. Exporting the same rows to CSV peaked at **6.14 MiB** with `--stream` and **22.38 MiB** without it.
+
+Median RSS across five runs with local SQLite on macOS ARM64 (ReleaseSafe, 120×40 terminal).
 
 ## Documentation
 
@@ -127,10 +129,6 @@ See the complete [usage guide](docs/usage.md) for commands, keybindings, browsin
 ## Design goals
 
 zpeek was built for a simple workflow: inspect a table, follow a relationship, run a query, and return to the code editor without switching to a heavy GUI. Connections and saved SQL stay in plain files, so the tool works well on a laptop, a server, or an SSH session.
-
-## Planned
-
-- [x] **Progressive results in the interactive SQL Editor.** Stream rows into the TUI as they arrive, with a bounded in-memory window and temporary spill file so large results remain navigable (`ctrl+o`) and exportable without retaining everything in memory.
 
 ## Contributing
 

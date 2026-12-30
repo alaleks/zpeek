@@ -42,6 +42,7 @@ pub const SchemaCache = struct {
         var columns: std.ArrayList([]const []const u8) = .empty;
         var current: std.ArrayList([]const u8) = .empty;
         var interned: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer interned.deinit(gpa);
         var all: std.ArrayList([]const u8) = .empty;
         for (r.rows) |row| {
             if (row.len == 0) continue;
@@ -52,7 +53,7 @@ pub const SchemaCache = struct {
                 try tables.append(a, try a.dupe(u8, t));
             }
             if (row.len > 1) if (row[1]) |col| {
-                const gop = try interned.getOrPut(a, col);
+                const gop = try interned.getOrPut(gpa, col);
                 if (!gop.found_existing) {
                     const owned = try a.dupe(u8, col);
                     gop.key_ptr.* = owned;

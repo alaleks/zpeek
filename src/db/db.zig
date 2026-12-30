@@ -206,7 +206,7 @@ pub const ResultBuilder = struct {
 
     fn discardStreamBatch(b: *ResultBuilder) void {
         b.rows.clearRetainingCapacity();
-        _ = b.batch_arena.reset(.retain_capacity);
+        _ = b.batch_arena.reset(.{ .retain_with_limit = @import("../memory.zig").retained_buffer_limit });
         b.row_chunk = &.{};
         b.batch_bytes = 0;
     }
@@ -691,4 +691,13 @@ test "row storage transfers ownership and survives allocation failures" {
     // In-place arena/list growth otherwise changes the allocation count between runs.
     var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), buildOwnedRows, .{});
+}
+
+test "discarding an oversized stream batch bounds the next batch arena" {
+    var b = ResultBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const limit = @import("../memory.zig").retained_buffer_limit;
+    _ = try b.batch_arena.allocator().alloc(u8, limit * 4);
+    b.discardStreamBatch();
+    try std.testing.expect(b.batch_arena.queryCapacity() <= limit);
 }

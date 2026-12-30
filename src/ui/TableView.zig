@@ -24,6 +24,7 @@ pub const BadgeColor = config.Color;
 
 /// Rows copied from a spooled result into the grid at a time.
 pub const spool_page_rows = 1000;
+const spool_page_bytes = 4 * 1024 * 1024;
 
 const ForeignKey = struct {
     id: []const u8,
@@ -200,7 +201,7 @@ pub fn init(gpa: Allocator, result: *db.Result, owns_result: bool, title: []cons
 pub fn initSpool(gpa: Allocator, spool: *Spool, title: []const u8, database: []const u8, database_color: ?BadgeColor) (Spool.ReadError || Allocator.Error)!*TableView {
     const result = try gpa.create(db.Result);
     errdefer gpa.destroy(result);
-    result.* = try spool.readResult(gpa, 0, spool_page_rows, null);
+    result.* = try spool.readWindow(gpa, 0, spool_page_rows, null, spool_page_bytes);
     errdefer result.deinit();
     const tv = try init(gpa, result, true, title, null, database, database_color);
     tv.spool = spool.retain();
@@ -1536,7 +1537,31 @@ test "non-aligned spool paging returns to the exact previous offset" {
     try std.testing.expectEqual(@as(u64, 300), tv.spool_offset);
     _ = try tv.handleKey(.{ .codepoint = 'p' });
     try std.testing.expectEqual(@as(u64, 0), tv.spool_offset);
+    try std.testing.expectEqual(@as(usize, 300), tv.result.rows.len);
     try std.testing.expectEqual(@as(usize, 0), tv.spool_history.items.len);
+}
+
+test "up returns to the preceding wide row after a live page grows" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spool = try Spool.create(a, std.testing.io, .{ .spill_dir = tmp.dir });
+    defer spool.release();
+    try spool.setColumns(&.{ "id", "payload" });
+    const payload: [8192]u8 = @splat('z');
+    var id: [16]u8 = undefined;
+    for (0..250) |i| try spool.append(&.{&.{ try std.fmt.bufPrint(&id, "{d}", .{i}), &payload }});
+    const tv = try TableView.initSpool(a, spool, "Result", "", null);
+    defer tv.deinit();
+    const first_len = tv.result.rows.len;
+    for (250..1000) |i| try spool.append(&.{&.{ try std.fmt.bufPrint(&id, "{d}", .{i}), &payload }});
+    _ = try tv.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(first_len, tv.spool_offset);
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.up });
+    try std.testing.expectEqual(@as(u64, 0), tv.spool_offset);
+    try std.testing.expectEqual(first_len - 1, tv.row);
+    _ = try tv.handleKey(.{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(first_len, tv.spool_offset);
 }
 
 test "a spooled grid filters and sorts only the page it shows" {
@@ -1678,7 +1703,9 @@ fn toggleSort(tv: *TableView) Allocator.Error!Action {
 /// puts the cursor on the last row of the new page.
 fn loadSpoolPage(tv: *TableView, offset: u64, to_end: bool) Allocator.Error!Action {
     const spool = tv.spool orelse return .none;
-    var page = spool.readResult(tv.gpa, offset, spool_page_rows, null) catch |err| switch (err) {
+    // On return, preserve the original boundary even if more rows arrived.
+    const limit: usize = if (offset < tv.spool_offset) @intCast(tv.spool_offset - offset) else spool_page_rows;
+    var page = spool.readWindow(tv.gpa, offset, limit, null, spool_page_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Corrupt, error.SpillRead => return .{ .notice = "cannot read the spooled rows" },
     };

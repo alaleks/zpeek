@@ -27,3 +27,21 @@ test "small buffers are reused and oversized buffers release capacity" {
     clear(&buffer, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), buffer.capacity);
 }
+
+/// Reuse comparably sized packets, but release a previous outlier before reading.
+pub fn preparePacket(buffer: *std.ArrayList(u8), gpa: std.mem.Allocator, len: usize) void {
+    if (buffer.capacity > @max(retained_buffer_limit, len *| 2)) clear(buffer, gpa);
+}
+
+test "packet buffer drops a peak before a medium packet and reuses similar sizes" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.resize(a, 16 * 1024 * 1024);
+    preparePacket(&buf, a, 512 * 1024);
+    try std.testing.expectEqual(@as(usize, 0), buf.capacity);
+    try buf.resize(a, 512 * 1024);
+    const capacity = buf.capacity;
+    preparePacket(&buf, a, 512 * 1024);
+    try std.testing.expectEqual(capacity, buf.capacity);
+}

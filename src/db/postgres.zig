@@ -759,9 +759,10 @@ fn receiveMessage(r: *Io.Reader, message: *std.ArrayList(u8), gpa: Allocator, sk
     const kind = try r.takeByte();
     const body_len = try checkedMessageBodyLength(try r.takeInt(u32, .big));
     if (skip_rows and (kind == 'D' or kind == 'd')) {
-        message.clearRetainingCapacity();
+        @import("../memory.zig").clear(message, gpa);
         try r.discardAll(body_len);
     } else {
+        @import("../memory.zig").preparePacket(message, gpa, body_len);
         try message.resize(gpa, body_len);
         try r.readSliceAll(message.items);
     }

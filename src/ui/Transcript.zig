@@ -161,7 +161,7 @@ pub fn add(t: *Transcript, content: Content) Allocator.Error!void {
 /// Memory a spool may keep resident; the rest of its rows live in a temporary file.
 fn spoolBytes(spool: ?*Spool) usize {
     const s = spool orelse return 0;
-    return s.opts.memory_bytes +| s.opts.page_bytes;
+    return s.residentBytes();
 }
 
 /// Refreshes the streaming result: `preview` (when given) replaces the shown
@@ -173,10 +173,10 @@ pub fn updateLive(t: *Transcript, preview: ?db.Result, total_rows: usize, elapse
     if (preview) |p| {
         c.result.deinit();
         c.result = p;
-        t.retained_bytes -|= e.retained_bytes;
-        e.retained_bytes = p.retained_bytes +| spoolBytes(c.spool);
-        t.retained_bytes +|= e.retained_bytes;
     }
+    t.retained_bytes -|= e.retained_bytes;
+    e.retained_bytes = c.result.retained_bytes +| spoolBytes(c.spool);
+    t.retained_bytes +|= e.retained_bytes;
     c.total_rows = total_rows;
     c.elapsed_ms = elapsed_ms;
     t.invalidate(e);
@@ -224,7 +224,7 @@ pub fn compact(t: *Transcript) Allocator.Error!void {
         if (r == newest) continue;
         if (e.content.result.spool) |spool| {
             // The preview copy is already compact; only the newest result stays openable.
-            const bytes = spoolBytes(spool);
+            const bytes = e.retained_bytes -| r.retained_bytes;
             spool.release();
             e.content.result.spool = null;
             t.retained_bytes -|= bytes;
@@ -276,7 +276,7 @@ fn compactEntry(t: *Transcript, e: *Entry) Allocator.Error!void {
     dropped.deinit();
     e.content.result.total_rows = total;
     // The cached layout pointed into the dropped arena.
-    _ = e.layout_arena.reset(.{ .retain_with_limit = render.scratch_limit });
+    _ = e.layout_arena.reset(.free_all);
     e.layout = &.{};
     e.layout_width = 0;
     t.retained_bytes -|= e.retained_bytes;
@@ -414,7 +414,11 @@ test "finishing a large result keeps its spool until a newer result arrives" {
     defer spool.release();
     try spool.setColumns(&.{ "id", "name" });
     try transcript.add(.{ .result = .{ .result = try previewResult(gpa, 3), .elapsed_ms = 1, .total_rows = 3, .streaming = true, .spool = spool.retain() } });
+    try spool.append(&.{&.{ "1", "row" }});
     try std.testing.expect(transcript.finishLive(try previewResult(gpa, inline_rows), 90_000, 2_000));
+    const retained = transcript.entries.items[0].retained_bytes;
+    try std.testing.expectEqual(transcript.lastResult().?.retained_bytes + spool.residentBytes(), retained);
+    try spool.append(&.{&.{ "2", "later" }});
     try std.testing.expect(transcript.lastSpool() == spool);
     try std.testing.expectEqual(@as(u32, 2), spool.refs.load(.monotonic));
     const entry = transcript.entries.items[0];
@@ -428,6 +432,7 @@ test "finishing a large result keeps its spool until a newer result arrives" {
     try transcript.compact();
     try std.testing.expect(transcript.lastSpool() == null);
     try std.testing.expectEqual(@as(u32, 1), spool.refs.load(.monotonic));
+    try std.testing.expectEqual(entry.content.result.result.retained_bytes, entry.retained_bytes);
     // The older entry still shows its 50 preview rows.
     try std.testing.expectEqual(@as(usize, inline_rows), entry.content.result.result.rows.len);
     try std.testing.expectEqual(@as(?usize, 90_000), entry.content.result.total_rows);
@@ -554,6 +559,7 @@ pub fn lastSpool(t: *const Transcript) ?*Spool {
 pub fn scrollBy(t: *Transcript, delta: isize, viewport: u16) void {
     if (delta < 0) {
         t.scroll -|= @intCast(-delta);
+        if (t.scroll == 0) t.layout_complete = false;
     } else if (t.layout_complete) {
         const max = t.total_lines -| viewport;
         t.scroll = @min(t.scroll + @as(usize, @intCast(delta)), max);
@@ -579,6 +585,13 @@ pub fn draw(t: *Transcript, win: vaxis.Window) Allocator.Error!void {
             laid_out += e.layout.len;
             if (i + 1 < t.entries.items.len and gapAfter(e, t.entries.items[i + 1])) laid_out += 1;
             if (laid_out >= needed and i > 0) break;
+        }
+        // Keep recent layouts warm. Older entries can rebuild from their content.
+        for (t.entries.items[0..i -| 8]) |entry| {
+            if (entry.layout.len == 0) continue;
+            entry.layout = &.{};
+            entry.layout_width = 0;
+            _ = entry.layout_arena.reset(.free_all);
         }
         t.total_lines = laid_out;
         if (i == 0) t.layout_complete = true;
@@ -1531,6 +1544,16 @@ test "draw lays out only visible bottom entries until scrolled up" {
     try std.testing.expect(!transcript.layout_complete);
     try std.testing.expectEqual(@as(u16, 0), transcript.entries.items[0].layout_width);
     try std.testing.expectEqual(@as(u16, 40), transcript.entries.items[29].layout_width);
+
+    transcript.scrollBy(100, win.height);
+    try transcript.draw(win);
+    const oldest = transcript.entries.items[0];
+    try std.testing.expect(oldest.layout_arena.queryCapacity() > 0);
+    transcript.scrollBy(-100, win.height);
+    try transcript.draw(win);
+    try std.testing.expectEqual(@as(usize, 0), oldest.layout_arena.queryCapacity());
+    try ensureLayout(oldest, 40);
+    try std.testing.expect(oldest.layout.len > 0);
 
     // Resizing only re-lays out the visible bottom entries.
     var narrow_screen = try vaxis.Screen.init(a, .{ .cols = 20, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
